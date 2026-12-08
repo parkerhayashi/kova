@@ -39,6 +39,13 @@ export type EngineInput = {
   paceZones: PaceZone[] | null;
   /** Garmin HR zone floors (Z1–Z5). */
   hrFloors: number[] | null;
+  /**
+   * Starting long run (min) when there's no run/walk block — from the
+   * longest recent continuous run, so the first continuous week isn't a jump.
+   */
+  startLongMin?: number | null;
+  /** Sessions already logged in the plan's first week before it starts (they count toward that week). */
+  doneFirstWeek?: { runs: number; lifts: number; rides: number };
 };
 
 export const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -394,7 +401,15 @@ export function generatePlan(input: EngineInput): PlanPreview {
   const daysIn = (m: string, endOffset = 0) =>
     dayRange(m < input.start ? input.start : m, [addDays(m, 6), addDays(race.date, -1 - endOffset)].sort()[0]!);
   /** Targets scale down for a partial first week. */
-  const scaled = (n: number, m: string) => Math.min(n, Math.ceil((n * daysIn(m).length) / 7));
+  /**
+   * The first week: what's left of the target after what was already logged
+   * that week (or, without that, the target scaled to the days left).
+   */
+  const scaled = (n: number, m: string, sport: "runs" | "lifts" | "rides" = "runs") => {
+    const days = daysIn(m).length;
+    if (m === planMonday && input.doneFirstWeek) return Math.max(0, Math.min(days, n - input.doneFirstWeek[sport]));
+    return Math.min(n, Math.ceil((n * days) / 7));
+  };
 
   // --- 1. Run/walk block: the queue in order, `runs` a week ------------------
   const queue = [...input.runWalk];
@@ -418,7 +433,14 @@ export function generatePlan(input: EngineInput): PlanPreview {
   const baseWeeks = Math.max(0, nWeeks - taperWeeks - peakWeeks - buildWeeks);
   const phaseOf = (w: number): PlanPhase =>
     w < baseWeeks ? "base" : w < baseWeeks + buildWeeks ? "build" : w < baseWeeks + buildWeeks + peakWeeks ? "peak" : "taper";
-  const lastRwLong = Math.max(45, ...drafts.filter((w) => w.kind.startsWith("long")).map((w) => w.duration_min ?? 0));
+  const rwLongs = drafts.filter((w) => w.kind.startsWith("long")).map((w) => w.duration_min ?? 0);
+  // Long runs ramp from the run/walk block's last long session, else from the
+  // longest recent continuous run (+5 min), else 45 min.
+  const lastRwLong = rwLongs.length
+    ? Math.max(45, ...rwLongs)
+    : input.startLongMin
+      ? Math.max(25, round5(input.startLongMin + 5))
+      : 45;
   const peakLong = Math.min(150, Math.max(lastRwLong + 20, Math.round(race.estimate_min * 0.8)));
   const rampWeeks = Math.max(1, baseWeeks + buildWeeks);
 
@@ -442,6 +464,7 @@ export function generatePlan(input: EngineInput): PlanPreview {
     longMin = round5(longMin * taperFactor);
     easyMin = round5(easyMin * taperFactor);
     const n = scaled(c.runs, monday);
+    if (n === 0) return;
     const steadyFinish = phase === "peak" && longMin >= 60;
     drafts.push({
       week: monday,
@@ -505,7 +528,7 @@ export function generatePlan(input: EngineInput): PlanPreview {
   for (const m of weeks) {
     const phase = phaseOfWeek(m);
     const light = phase === "taper" || phase === "race";
-    const n = phase === "race" ? Math.min(c.lifts, 2) : phase === "taper" ? Math.min(c.lifts, 3) : scaled(c.lifts, m);
+    const n = phase === "race" ? Math.min(c.lifts, 2) : phase === "taper" ? Math.min(c.lifts, 3) : scaled(c.lifts, m, "lifts");
     const legs = light || n < 2 ? 0 : Math.min(c.legs, n - 1);
     for (let k = 0; k < n; k++) {
       const kind: LiftKind = light || n === 1 ? "full" : k < legs ? "legs" : nextUpper;
@@ -524,7 +547,7 @@ export function generatePlan(input: EngineInput): PlanPreview {
     }
     if (phase === "race") continue;
     const minutes = phase === "taper" ? 30 : phase === "build" || phase === "peak" ? 60 : 45;
-    for (let k = 0; k < scaled(c.rides, m); k++) {
+    for (let k = 0; k < scaled(c.rides, m, "rides"); k++) {
       drafts.push({
         week: m,
         sport: "ride",

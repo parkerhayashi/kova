@@ -210,7 +210,10 @@ export function DayDetail({
                 ) : (
                   <span className="size-2.5 shrink-0 rounded-full" style={markStyle(e)} />
                 )}
-                <span className={cn("min-w-0 flex-1 truncate", dimmed(e) && "text-text-muted line-through")}>{entryText(e)}</span>
+                <span className={cn("min-w-0 flex-1 truncate", dimmed(e) && "text-text-muted line-through")}>
+                  {entryText(e)}
+                  {e.est_km && !entryDone(e) ? <span className="text-text-muted"> ≈ {formatDistance(e.est_km)}</span> : null}
+                </span>
                 <span className="text-text-muted shrink-0 text-xs">
                   {entryDone(e)
                     ? "Done"

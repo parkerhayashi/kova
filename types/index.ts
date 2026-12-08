@@ -1050,4 +1050,6 @@ export interface CalendarEntry {
   /** Plan workouts: which sport, and whether it's upcoming / missed / skipped. */
   sport?: PlanSport;
   state?: string;
+  /** Time-based runs: estimated distance at the current easy pace. */
+  est_km?: number | null;
 }

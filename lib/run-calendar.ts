@@ -123,7 +123,7 @@ export function buildActivityEntries(input: {
  * Runs already designated for fuel show once, as the planned run.
  */
 export function buildPlanEntries(
-  workouts: (PlanWorkout & { state: string })[],
+  workouts: (PlanWorkout & { state: string; est_km?: number | null })[],
 ): CalendarEntry[] {
   return workouts
     .filter((w) => w.state !== "done" && !w.planned_run_id && w.kind !== "race")
@@ -141,6 +141,7 @@ export function buildPlanEntries(
       label: w.title,
       sport: w.sport,
       state: w.state,
+      est_km: w.est_km ?? null,
     }));
 }
 

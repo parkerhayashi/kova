@@ -5,10 +5,10 @@ import { listHevyWorkoutsBetween } from "@/lib/data/hevy";
 import { getInjuries } from "@/lib/data/injuries";
 import { getTimezone } from "@/lib/data/oura";
 import { getPerformance } from "@/lib/data/performance";
-import { deletePlannedRun, getUpcomingRace, savePlannedRun, type UpcomingRace } from "@/lib/data/running";
+import { deletePlannedRun, getRecentEasyPace, getUpcomingRace, savePlannedRun, type UpcomingRace } from "@/lib/data/running";
 import { injuryName, isLowerBody } from "@/lib/injuries";
 import { proposeChanges, reconcile, reflowWeek, type AdaptWorkout, type Proposal, type WorkoutState } from "@/lib/plan-adapt";
-import { classifyLift, fuelRunType, generatePlan, mondayOf, planCounts, targets, type Booked, type LiftKind, type RunWalkItem } from "@/lib/plan-engine";
+import { classifyLift, fuelRunType, generatePlan, mondayOf, planCounts, targets, type Booked, type EngineInput, type LiftKind, type RunWalkItem } from "@/lib/plan-engine";
 import { qualifiesForFueling, raceTitle } from "@/lib/run-fuel";
 import { addDays, daysBetween, formatIsoDateLabel, normalizeIsoDate, todayInTimezone } from "@/lib/utils";
 import type { ActualRun, PlanOp, PlanSettings, PlanSuggestion, PlanWorkout, TrainingPlan } from "@/types";
@@ -18,6 +18,8 @@ const day = (v: string) => normalizeIsoDate(v) ?? v;
 const FALLBACK_RACE_MIN_PER_MILE = 13;
 
 export type PlanWorkoutView = AdaptWorkout & {
+  /** Time-based easy / long runs: roughly how far that is at your current easy pace. */
+  est_km: number | null;
   /** What was actually done, when matched. */
   actual: { title: string; minutes: number; source: "run" | "ride" | "lift" } | null;
 };
@@ -138,6 +140,7 @@ async function matchWorkouts(workouts: PlanWorkout[], today: string, planStart: 
       actual_date: hit?.date ?? null,
       actual_kind: hit?.kind ?? null,
       actual: hit ? { title: hit.title, minutes: Math.round(hit.minutes), source: hit.sport } : null,
+      est_km: null,
     };
   });
   const logged: Booked[] = pool.map((d) => ({
@@ -147,6 +150,30 @@ async function matchWorkouts(workouts: PlanWorkout[], today: string, planStart: 
   }));
   return { workouts: views, logged };
 }
+
+/** Runs whose minutes get a distance estimate (quality runs are paced differently). */
+const ESTIMATED_KINDS = new Set(["easy", "long", "run_walk", "long_run_walk"]);
+
+/**
+ * Easy pace (min/km) for distance estimates: the median of the last 4 weeks'
+ * continuous watch runs, else the 90-day easy pace (which includes run/walks).
+ */
+const getEstimatePace = cache(async function getEstimatePace(): Promise<number> {
+  const today = todayInTimezone(await getTimezone());
+  const db = createServiceClient();
+  const { data } = await db
+    .from("actual_runs")
+    .select("actual_duration_min, actual_distance_km, metrics")
+    .gte("date", addDays(today, -28))
+    .not("actual_distance_km", "is", null);
+  const paces = ((data as Pick<ActualRun, "actual_duration_min" | "actual_distance_km" | "metrics">[]) ?? [])
+    // Named watch runs only: manual entries have no name, so a run/walk can't be told apart.
+    .filter((r) => (r.actual_distance_km ?? 0) > 0.8 && !!r.metrics?.activity_name && !RUN_WALK_NAME.test(r.metrics.activity_name))
+    .map((r) => r.actual_duration_min / r.actual_distance_km!)
+    .sort((a, b) => a - b);
+  if (paces.length) return paces[Math.floor(paces.length / 2)]!;
+  return (await getRecentEasyPace()).pace_min_per_km;
+});
 
 async function buildActivePlan(): Promise<ActivePlan | null> {
   const loaded = await loadPlan();
@@ -159,7 +186,15 @@ async function buildActivePlan(): Promise<ActivePlan | null> {
     db.from("plan_reviews").select("week_start, summary").eq("plan_id", loaded.plan.id).order("week_start", { ascending: false }).limit(1).maybeSingle(),
     getUpcomingRace(today),
   ]);
-  const { workouts, logged } = matched;
+  const pace = await getEstimatePace();
+  const workouts = matched.workouts.map((w) => ({
+    ...w,
+    est_km:
+      w.sport === "run" && ESTIMATED_KINDS.has(w.kind) && w.duration_min && !w.distance_km && pace > 0
+        ? Math.round((w.duration_min / pace) * 10) / 10
+        : null,
+  }));
+  const { logged } = matched;
   const rows = (sugg.data as PlanSuggestion[]) ?? [];
   const weekAgo = new Date(Date.now() - 7 * 86_400_000).toISOString();
   const current = workouts.find((w) => w.date >= today) ?? workouts.at(-1);
@@ -236,10 +271,17 @@ export async function reconcilePlan(opts: { dryRun?: boolean } = {}): Promise<nu
 
 export type CreatePlanInput = { settings: PlanSettings; include_run_walk: boolean };
 
-/** Generate and save a new plan toward the next race (archiving any active plan). */
-export async function createPlan(input: CreatePlanInput): Promise<TrainingPlan> {
+/** Run names like "5/1 Easy Run" are run/walks; a plain "Running" is continuous. */
+const RUN_WALK_NAME = /\b\d+(?:\.\d+)?\s*[/:]\s*\d+(?:\.\d+)?\b|run\s*\/\s*walk/i;
+
+/**
+ * Everything a new plan is built from — read-only, so it can be previewed.
+ * Without the run/walk block, long runs start from the longest recent
+ * continuous run. Sessions already logged this week count toward week 1.
+ */
+async function planInputs(input: CreatePlanInput) {
   const c = planCounts(input.settings);
-  const s: PlanSettings = {
+  const settings: PlanSettings = {
     runs_per_week: c.runs,
     lifts_per_week: c.lifts,
     rides_per_week: c.rides,
@@ -250,30 +292,58 @@ export async function createPlan(input: CreatePlanInput): Promise<TrainingPlan> 
   const today = todayInTimezone(await getTimezone());
   const race = await getUpcomingRace(today);
   if (!race || race.distance_km == null) throw new Error("Add your goal race on the Training calendar first");
+  const start = addDays(today, 1);
+  const weekStartDay = mondayOf(start);
 
   const db = createServiceClient();
-  const [queueRes, perf] = await Promise.all([
+  const [queueRes, perf, recentRes, lifts, rides] = await Promise.all([
     input.include_run_walk
       ? db.from("training_plan_runs").select("run_type, distance_km, duration_min, notes").is("actual_run_id", null).order("position")
       : Promise.resolve({ data: [] }),
     getPerformance(90),
+    db.from("actual_runs").select("date, actual_duration_min, metrics").gte("date", addDays(today, -21)).lte("date", today),
+    weekStartDay <= today ? listHevyWorkoutsBetween(weekStartDay, today) : Promise.resolve([]),
+    weekStartDay <= today ? getGarminActivitiesBetween(weekStartDay, today, "cycling") : Promise.resolve([]),
   ]);
+  const recent = ((recentRes.data as Pick<ActualRun, "date" | "actual_duration_min" | "metrics">[]) ?? []).map((r) => ({ ...r, date: day(r.date) }));
+  const continuous = recent.filter((r) => !RUN_WALK_NAME.test(r.metrics?.activity_name ?? ""));
+  const runWalk = (queueRes.data as RunWalkItem[]) ?? [];
   const predicted = perf.predictions.predictions.find((p) => p.key === "race")?.minutes;
-  const estimate = s.goal_time_min ?? predicted ?? (race.distance_km / 1.609344) * FALLBACK_RACE_MIN_PER_MILE;
+  const estimate = settings.goal_time_min ?? predicted ?? (race.distance_km / 1.609344) * FALLBACK_RACE_MIN_PER_MILE;
 
-  const preview = generatePlan({
-    start: addDays(today, 1),
+  const engine: EngineInput = {
+    start,
     race: {
       date: race.date,
       km: race.distance_km,
       name: raceTitle({ race_name: race.name, event_type: race.event_type }, race.distance_km),
       estimate_min: estimate,
     },
-    settings: s,
-    runWalk: (queueRes.data as RunWalkItem[]) ?? [],
+    settings,
+    runWalk,
     paceZones: perf.paceZones,
     hrFloors: perf.hrZones?.floors ?? null,
-  });
+    startLongMin: runWalk.length ? null : Math.max(0, ...continuous.map((r) => r.actual_duration_min)) || null,
+    doneFirstWeek: {
+      runs: recent.filter((r) => r.date >= weekStartDay).length,
+      lifts: lifts.filter((w) => w.date && w.date >= weekStartDay).length,
+      rides: rides.length,
+    },
+  };
+  return { settings, race, today, engine };
+}
+
+/** What a new plan would look like — nothing is saved. */
+export async function previewPlan(input: CreatePlanInput) {
+  const { engine } = await planInputs(input);
+  return { input: engine, preview: generatePlan(engine) };
+}
+
+/** Generate and save a new plan toward the next race (archiving any active plan). */
+export async function createPlan(input: CreatePlanInput): Promise<TrainingPlan> {
+  const { settings: s, race, today, engine } = await planInputs(input);
+  const preview = generatePlan(engine);
+  const db = createServiceClient();
 
   // Retire the old plan (its future fuel designations go with it).
   const old = await loadPlan();

@@ -17,6 +17,7 @@ import { Card } from "@/components/ui/Card";
 import { Field, Input, Select } from "@/components/ui/Input";
 import type { ActivePlan, PlanWorkoutView } from "@/lib/data/plan";
 import { mondayOf, planCounts, WEEKDAYS, weekday } from "@/lib/plan-engine";
+import { formatDistance } from "@/lib/run-fuel";
 import { addDays, cn, formatIsoDateLabel } from "@/lib/utils";
 import type { PlanSettings, PlanSport } from "@/types";
 
@@ -269,6 +270,7 @@ export function PlannedWorkout({ w, today, showActions = true }: { w: PlanWorkou
           <p className="flex items-center gap-2 text-sm font-semibold">
             <SportIcon sport={w.sport} />
             {w.title}
+            {w.est_km ? <span className="text-text-muted font-normal">≈ {formatDistance(w.est_km)}</span> : null}
           </p>
           <p className="text-text-muted text-xs">
             {w.state === "upcoming" && w.kind !== "race" ? (w.pinned ? "Moved by you to " : "Pencilled in ") : ""}
@@ -413,7 +415,10 @@ export function PlanCard({
                     className="size-2.5 shrink-0 rounded-full"
                     style={w.state === "done" ? { background: SPORT_COLOR[w.sport] } : { boxShadow: `inset 0 0 0 1.5px ${SPORT_COLOR[w.sport]}` }}
                   />
-                  <span className="min-w-0 flex-1 truncate">{w.title}</span>
+                  <span className="min-w-0 flex-1 truncate">
+                    {w.title}
+                    {w.est_km && w.state !== "done" ? <span className="text-text-muted"> ≈ {formatDistance(w.est_km)}</span> : null}
+                  </span>
                   <span className="text-text-muted shrink-0 text-xs">
                     {w.state === "done" || w.pinned ? WEEKDAYS[dayIndex(w.date)] : w.date === today ? "today" : `${WEEKDAYS[dayIndex(w.date)]}?`}
                     {w.pinned && w.state !== "done" ? <Pin className="ml-1 inline size-3" aria-label="Moved by you" /> : null}
