@@ -1,97 +1,174 @@
-# Kova — Personal Health OS
+# Kova
 
-A personal, full-stack health dashboard that pulls a Garmin watch, Hevy
-lifting, food logging and weight into one interface — and turns the data into
-decisions: how many carbs a long run or a race needs, whether today is a day to
-train hard, which habits actually move sleep and recovery.
+Kova is my personal health app. It pulls my Garmin watch, my Hevy lifting log and my food logging into one place, then uses that data to plan my training for a 14.2-mile race in April 2027: what to run this week, how many carbs a long run needs, and how recovered I am.
 
-Built and used daily by one person. Hosted on Vercel, installable on iPhone as
-a PWA.
+I built it because my training, sleep and nutrition lived in separate apps that never talked to each other. It runs on Vercel and is installed on my iPhone as a web app (PWA). One user: me.
 
-## What it does
+**At a glance:** Next.js 16 + React 19 + TypeScript, Supabase (Postgres), about 43,000 lines of TypeScript, 23 pages, 49 API routes, 48 tables, 174 commits from June to December 2026.
 
-- **Home** — sleep score, Body Battery (with overnight HRV and resting HR) and
-  steps vs. goal; nutrition rings for all four macros; today's run, workout and
-  next race; a daily AI coach for the current cut.
-- **Training calendar** — runs, races, lifts and rides on one calendar.
-  - Runs import from Garmin (laps, heart-rate zones, pace / HR chart, training
-    effect) and de-duplicate against manual and Apple Health copies of the
-    same run.
-  - Lifts pair Hevy's sets with the Garmin strength session recorded alongside
-    (heart rate, training load).
-  - Rides (indoor and outdoor) show power, normalized power, TSS and HR.
-- **Run fuel & race carb-loading** — long runs and rides add carbs to the day's
-  target (estimated from the plan, reconciled to the actual activity); races
-  schedule a g/kg carb load with lead-time validation; gels are logged from
-  saved products with their own carbs and caffeine.
-- **Nutrition** — USDA / Open Food Facts search, restaurant catalogs, saved
-  meals, and photo capture (Claude vision) that logs per-ingredient macros.
-  Targets adapt from intake and weight trend.
-- **Sleep, Body Battery & HRV, Activity** — Garmin's sleep breakdown, HRV vs.
-  baseline, Body Battery curve, intensity minutes and stress, with Oura
-  history kept from before the switch.
-- **Trends** — cross-source correlations (e.g. alcohol → next-day HRV, sleep →
-  run pace) and weekly mileage vs. recovery.
-- **Muse** — an AI-assistant connector (OpenAPI) that reads the data and can
-  make a few scoped writes: update the run plan, log runs, log fuel.
+---
 
-## Stack
+## How it works
 
-| Layer        | Tech                                                    |
-| ------------ | ------------------------------------------------------- |
-| Framework    | Next.js 16 (App Router) + React 19                      |
-| Styling      | Tailwind CSS v4 (CSS `@theme` tokens)                   |
-| Data viz     | Recharts                                                |
-| Database     | Supabase (Postgres), schema in `supabase/schema.sql`    |
-| Mobile       | PWA (hand-rolled service worker + manifest)             |
-| Hosting      | Vercel (CI/CD + Cron)                                   |
-| Integrations | Garmin Connect Personal API (+ `@garmin/fitsdk`), Hevy, Oura (retired), USDA FoodData Central, Open Food Facts, Claude API |
+```mermaid
+flowchart LR
+  subgraph Sources
+    G[Garmin watch]
+    H[Hevy app]
+    P[Meal photo]
+    F[Food search: USDA, Open Food Facts, dining menus]
+  end
 
-## Getting started
+  G -->|Personal API + .FIT files| SG[Garmin sync]
+  H -->|webhook + daily cron| SH[Hevy sync]
+  P -->|Claude vision| C[Meal capture + review]
+  F --> N[Nutrition logging]
+
+  SG --> DB[(Supabase Postgres)]
+  SH --> DB
+  C --> DB
+  N --> DB
+
+  DB --> L[Pure logic: run fuel, Recovery, training plan, insights]
+  L --> UI[Dashboard pages]
+  DB --> UI
+  DB <-->|bearer-token API| M[Muse assistant]
+```
+
+- **Everything goes through the database.** Syncs write to Postgres, and pages only read Postgres, never a third-party API. If Garmin is down, the app still works.
+- **Syncs happen when I open the app** (`after()` in [`app/(dashboard)/layout.tsx`](app/(dashboard)/layout.tsx)), plus daily crons in [`vercel.json`](vercel.json). Vercel's free plan only allows daily crons, so syncing on open keeps data fresh.
+- **Logic is split from data access.** Pure functions live in `lib/` (`run-fuel.ts`, `performance.ts`, `plan-engine.ts`, `plan-adapt.ts`, `insights.ts`). Database reads and writes live in `lib/data/`.
+- **One schema file.** [`supabase/schema.sql`](supabase/schema.sql) is idempotent and applied with `npm run db:push`.
+
+---
+
+## A tour of the app
+
+| Page | What it shows |
+|---|---|
+| **Home** | Sleep, Body Battery and steps; macro rings; today's training; race countdown; a daily AI coach for my cut. |
+| **Training** | One calendar for runs, lifts and rides, colored by sport. A plan built from weekly targets that re-plans itself when I log something or move a session. |
+| **Running** | Each run from Garmin with laps, heart-rate zones and a pace and heart-rate chart, plus run fuel and race carb-loading. |
+| **Performance** | Recovery and Strain scores, fitness and fatigue over time, time in heart-rate zones, race predictions. |
+| **Insights** | A weekly report, and how food ties into recovery and performance. |
+| **Nutrition** | Food search, restaurant and Duke dining catalogs, saved meals, and photo logging with Claude. |
+| **Sleep, Body Battery & HRV, Activity** | Garmin's daily data, with my older Oura history kept. |
+| **Trends** | Correlations across sources, such as sleep vs. Recovery, strain vs. next-day Recovery, and sleep vs. run pace. |
+
+---
+
+## Three design decisions
+
+### 1. One run, many sources
+
+**Problem:** the same run can arrive from Garmin, from a manual log, and from Apple Health (relayed through Oura). It has to count once, and I want to keep the best record.
+
+**How it works** ([`lib/data/running.ts`](https://github.com/parkerhayashi/kova/blob/89e73c92f440973a90a5c42b49f293be50e85d83/lib/data/running.ts#L1101-L1131)):
+- `sameRun` treats two records as the same run if their time windows overlap. Without start times, it falls back to the same day with durations within 25%.
+- `SOURCE_PRIORITY` ranks Garmin above manual above Apple Health, because Garmin has the most detail.
+- [`ingestActualRuns`](https://github.com/parkerhayashi/kova/blob/89e73c92f440973a90a5c42b49f293be50e85d83/lib/data/running.ts#L1148-L1262): when a better record arrives, it **takes over the existing row in place**, keeping the row's id. My training plan and gel logs point at that id, so nothing breaks.
+- Deleting an imported run records its id in `dismissed_run_imports`, so the next sync never brings it back.
+
+**Why not the alternatives:**
+- Matching on exact start times fails, because devices disagree by minutes and manual logs have no start time.
+- Keeping both records and merging when reading would push that logic into every query.
+- Deleting and re-inserting the better record would break the links that point at it.
+
+**Tradeoff:** two runs of similar length on the same day, with no start times, can be merged by mistake.
+
+### 2. Estimate first, then correct to reality
+
+**Problem:** a long run changes how many carbs I should eat that day, but in the morning the run hasn't happened yet.
+
+**How it works:**
+- [`lib/run-fuel.ts`](https://github.com/parkerhayashi/kova/blob/89e73c92f440973a90a5c42b49f293be50e85d83/lib/run-fuel.ts#L111-L135): runs over 75 minutes, or hard runs over 60, add carbs for every hour after the first. These are pure functions.
+- [`recomputeDay`](https://github.com/parkerhayashi/kova/blob/89e73c92f440973a90a5c42b49f293be50e85d83/lib/data/running.ts#L268-L310) estimates the day's target from the plan, then recomputes it from the actual run once it syncs. It stores which one it used (`basis`: planned or actual), so the app shows "estimated" or "actual".
+- Races get a multi-day carb load sized in grams per kilogram of body weight. It shortens automatically if I add a race too close to race day.
+
+**Tradeoff:** every place that writes a run has to trigger the recompute. If a new one forgets, the target goes stale.
+
+### 3. AI with guardrails: the model proposes, code checks, I approve
+
+**Problem:** AI output that touches my health data or training plan shouldn't change anything on its own.
+
+**How it works:**
+- **Weekly training review** ([`lib/plan-review.ts`](https://github.com/parkerhayashi/kova/blob/89e73c92f440973a90a5c42b49f293be50e85d83/lib/plan-review.ts#L24-L36)):
+  - Claude must answer in a fixed schema.
+  - [`toOp`](https://github.com/parkerhayashi/kova/blob/89e73c92f440973a90a5c42b49f293be50e85d83/lib/plan-review.ts#L111-L148) checks each proposed change against the real plan. It only allows four actions (shorten, make easy, skip, swap a run for a ride) and rejects unknown or finished sessions.
+  - Valid changes are saved as suggestions. Nothing changes until I tap Accept.
+- **Meal photos:**
+  - Claude lists each food with an estimated weight and its nutrients ([`lib/nutrition-capture.ts`](lib/nutrition-capture.ts)).
+  - A photo can't show depth, so portion estimates can be off. Instead of trusting them, the review screen shows each item's confidence and lets me edit grams (nutrients rescale) or type a correction ([`MealCaptureReview.tsx`](https://github.com/parkerhayashi/kova/blob/89e73c92f440973a90a5c42b49f293be50e85d83/components/nutrition/MealCaptureReview.tsx#L79-L128)).
+- **Automatic vs. suggested plan changes** ([`lib/plan-adapt.ts`](lib/plan-adapt.ts)):
+  - Changes that follow what I actually logged apply on their own (`reconcile`): a missed session carries forward, a moved session re-plans the rest of the week.
+  - Judgment calls about pain, injury or ramping up too fast are suggestions I approve (`proposeChanges`).
+- **Muse**, my AI assistant, connects through a bearer-token API ([`lib/muse/auth.ts`](https://github.com/parkerhayashi/kova/blob/89e73c92f440973a90a5c42b49f293be50e85d83/lib/muse/auth.ts#L16-L27)). It can read everything but only write a few things: log runs, gels and injuries. It can't replace the training plan while one is active ([returns 409](https://github.com/parkerhayashi/kova/blob/89e73c92f440973a90a5c42b49f293be50e85d83/app/api/muse/running-plan/route.ts#L131-L139)).
+
+**Tradeoff:** Muse uses one token for all of its routes, with no per-route permission and no log of what it wrote.
+
+---
+
+## Challenges I hit
+
+| Problem | What I changed | Commit |
+|---|---|---|
+| Weigh-ins saved onto the wrong day and wiped it, from time-zone shifts and the iOS date picker | Resolve "today" on the server in my time zone; treat calendar dates and timestamps as different types | [`264baf8`](https://github.com/parkerhayashi/kova/commit/264baf8), [`d70a1bb`](https://github.com/parkerhayashi/kova/commit/d70a1bb) |
+| Photo capture kept failing: model retired, numbers returned as strings, strict JSON mode rejected my schema | Parse and validate the model's output on the server instead of relying on the API's strict mode | [`9091c44`](https://github.com/parkerhayashi/kova/commit/9091c44), [`56e3ceb`](https://github.com/parkerhayashi/kova/commit/56e3ceb) |
+| Duplicate runs: I first ranked manual logs above Garmin | Flipped to Garmin first, and made the better record take over the existing row | [`c2102a5`](https://github.com/parkerhayashi/kova/commit/c2102a5), [`3229410`](https://github.com/parkerhayashi/kova/commit/3229410) |
+| A data route was reachable without logging in: the login check skipped every `/api/sync` path, assuming all were crons | Exempt exact paths only, and make cron routes refuse everything in production without a secret | [`67060e3`](https://github.com/parkerhayashi/kova/commit/67060e3) |
+| Moving one run rebuilt the whole week and pulled the next run forward | Re-plan with as little change as possible, pushing sessions later, spaced around everything I've logged | [`a2e6f73`](https://github.com/parkerhayashi/kova/commit/a2e6f73) |
+
+---
+
+## Data model (key tables)
+
+- `actual_runs`: one row per run, with `source` and a unique `external_id`. Each has `run_laps` and `run_streams`.
+- `sleep` and `activity`: one row per day, with a `source` column. When I switched from Oura to Garmin, Garmin data went into the same tables, so history continued. Garmin-only stats live in `garmin_daily`.
+- `meals`, `mid_run_intakes` (gels), `planned_runs` and `run_fuel_adjustments` (the day's carb change, planned or actual).
+- `training_plans`, with many `plan_workouts`, `plan_suggestions` (proposed or applied changes) and `plan_reviews` (one AI review per week).
+
+---
+
+## What I'd improve next
+
+- **Tests.** There's no automated test suite yet. The scheduler, the fuel math and run de-duplication are pure functions, so they're the first thing I'd put under tests.
+- **Scoped, audited AI access.** Give each of Muse's write routes its own permission, and log every write it makes.
+- **Error handling.** Many database reads treat a failed query as "no data" instead of surfacing the error.
+- **Schema cleanup.** Move to versioned migrations, and drop tables left over from features I removed.
+
+---
+
+## How I built it
+
+I used AI coding agents (Cursor, then Claude Code) to write most of the code; every commit says so in its co-author line. I decided what to build and why, designed the data model, made the tradeoffs above, and checked every change against my own real data. When an agent's first version was wrong, I caught it and redirected it. The re-planning fix above is an example.
+
+---
+
+## Running it locally
 
 ```bash
 npm install
-cp .env.example .env.local   # fill in Supabase + integration credentials
-npm run db:push              # apply supabase/schema.sql (idempotent)
+cp .env.example .env.local   # Supabase + integration credentials
+npm run db:push              # apply supabase/schema.sql (safe to re-run)
 npm run db:check             # confirm every table is reachable
 npm run dev
 ```
 
-Open http://localhost:3000. Requires Node 25.
+Requires Node 25. All credentials are server-side environment variables (see [`.env.example`](.env.example)). The app sits behind a password and authenticator-code login ([`proxy.ts`](proxy.ts)). Cron routes need `CRON_SECRET` and refuse every request in production without it.
 
-### Environment
+**Stack:** Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Recharts, Supabase (Postgres), Vercel. Integrations: Garmin Connect Personal API with `@garmin/fitsdk`, Hevy, Claude API, USDA FoodData Central, Open Food Facts, Oura (retired).
 
-All credentials are server-side env vars (see [`.env.example`](.env.example)),
-never exposed to the browser. Synced data is cached in Supabase; pages read
-from the database, not third-party APIs.
-
-The whole app sits behind a single-user password gate (`KOVA_PASSWORD`, with
-optional TOTP). Cron routes authenticate with `CRON_SECRET` and refuse every
-request in production if it isn't set.
-
-## Project layout
+**Layout:**
 
 ```
-app/
-  (dashboard)/        home, training, running, cycling, workouts, nutrition,
-                      sleep, recovery, activity, weight, trends, settings
-  api/                sync/* (cron), muse/* (AI connector), auth, CRUD routes
-components/           UI primitives, charts, feature components
-lib/                  integrations (garmin, hevy, oura, usda, openfoodfacts),
-                      pure domain logic (run fuel, nutrition goals, trends)
-lib/data/             Supabase reads / writes per domain
-types/                domain types mirroring the DB schema
-supabase/schema.sql   full Postgres schema (idempotent)
+app/(dashboard)/   pages: home, training, running, performance, insights, nutrition...
+app/api/           syncs, Hevy webhook, nutrition, Muse API, auth
+lib/               pure logic and integrations
+lib/data/          database reads and writes
+supabase/          schema.sql
+types/             shared types
 ```
-
-## Design system
-
-Dark-gray base with semantic data accents — recovery green, sleep blue,
-activity amber, stress red, nutrition tan. Accent colors appear **only on
-data** (metric values, chart lines, dots); all chrome stays monochrome. Tokens
-live in [`app/globals.css`](app/globals.css).
 
 ## License
 
-All rights reserved — see [LICENSE](LICENSE). The code is public to read, not
-licensed for reuse.
+All rights reserved. See [LICENSE](LICENSE). The code is public to read, not licensed for reuse.
