@@ -15,7 +15,7 @@ export default function PrivacyPage() {
           <h1 className="text-3xl font-semibold tracking-tight text-text-primary">
             Privacy Policy
           </h1>
-          <p className="mt-2 text-sm text-text-muted">Last updated: June 2026</p>
+          <p className="mt-2 text-sm text-text-muted">Last updated: December 2026</p>
         </header>
 
         <div className="card space-y-6 p-6 text-sm leading-relaxed text-text-secondary">
@@ -41,22 +41,19 @@ export default function PrivacyPage() {
             </p>
             <ul className="list-disc space-y-1 pl-5">
               <li>
-                <strong className="text-text-primary">Wearables &amp; fitness</strong>{" "}
-                — sleep, readiness, activity, heart rate, and workouts (e.g. via
-                Oura Ring OAuth)
+                <strong className="text-text-primary">Wearables &amp; fitness</strong>:{" "}
+                runs, rides, strength sessions, sleep, HRV, Body Battery, steps
+                and weigh-ins from Garmin; lifting from Hevy; older Oura history
               </li>
               <li>
-                <strong className="text-text-primary">Manual tracking</strong>{" "}
-                — supplements, weight, alcohol, and nutrition logs
+                <strong className="text-text-primary">Manual tracking</strong>:{" "}
+                supplements, weight, alcohol, nutrition (including meal photos),
+                injuries, and run fuel
               </li>
               <li>
-                <strong className="text-text-primary">Finances</strong> — manual
-                net-worth and subscription tracking stored in your browser; bank
-                data only if you later connect a financial aggregator
-              </li>
-              <li>
-                <strong className="text-text-primary">Workouts (coach)</strong>{" "}
-                — gym logs stored in your browser on each device
+                <strong className="text-text-primary">Finances</strong>: manual
+                net-worth and subscription tracking, plus bank data only if a
+                financial aggregator is connected
               </li>
             </ul>
           </section>
@@ -82,12 +79,12 @@ export default function PrivacyPage() {
                 Postgres database (encrypted at rest by the provider).
               </li>
               <li>
-                Integration tokens (Oura, etc.) are encrypted with AES-256-GCM
-                before being stored in the database.
+                Integration tokens (Oura, Plaid) and the two-factor secret are
+                encrypted with AES-256-GCM before being stored in the database.
               </li>
               <li>
-                Some modules keep data only in your browser&apos;s local storage
-                and do not upload it to the server.
+                The Coach and Finances screens keep a copy in your browser&apos;s
+                local storage and sync it to the database behind the login.
               </li>
               <li>
                 API credentials and encryption keys are stored in server
@@ -103,10 +100,18 @@ export default function PrivacyPage() {
             <p>
               When you connect an integration, Kova calls that provider&apos;s
               API from the server, caches the results in your database, and
-              displays them in the app. Current or planned integrations include
-              Oura, Hevy, USDA FoodData Central, Open Food Facts, and
-              optionally Plaid for bank data. Each provider has its own privacy
-              policy governing the data they hold.
+              displays them in the app. Integrations: Garmin Connect, Hevy, USDA
+              FoodData Central, Open Food Facts, optionally Plaid for bank data,
+              and Oura (retired, history only). Each provider has its own
+              privacy policy governing the data they hold.
+            </p>
+            <p className="mt-3">
+              <strong className="text-text-primary">AI processing:</strong> meal
+              photos and summarized health and training metrics are sent from
+              the server to Anthropic&apos;s Claude API to estimate nutrition,
+              write coaching notes and review the training plan. Kova only
+              applies an AI-suggested plan change after it is approved in the
+              app.
             </p>
           </section>
 
@@ -135,7 +140,7 @@ export default function PrivacyPage() {
             <p>
               Data is retained for as long as you keep using the app. You can
               delete data by disconnecting integrations, clearing browser
-              storage for local-only modules, removing rows from the database,
+              storage, removing rows from the database,
               or deleting the Supabase project. There is no automated data
               expiry.
             </p>

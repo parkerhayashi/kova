@@ -4,7 +4,9 @@ Kova is my personal health app. It pulls my Garmin watch, my Hevy lifting log an
 
 I built it because my training, sleep and nutrition lived in separate apps that never talked to each other. It runs on Vercel and is installed on my iPhone as a web app (PWA). One user: me.
 
-**At a glance:** Next.js 16 + React 19 + TypeScript, Supabase (Postgres), about 43,000 lines of TypeScript, 23 pages, 49 API routes, 48 tables, 174 commits from June to December 2026.
+**At a glance:** Next.js 16 + React 19 + TypeScript, Supabase (Postgres), about 43,000 lines of TypeScript, 23 pages, 49 API routes, 48 tables, about 175 commits from June to December 2026.
+
+The live app is password-protected because it holds my health data, so the walkthrough video shows it running. Everything else is in this repo.
 
 ---
 
