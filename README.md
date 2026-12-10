@@ -112,11 +112,11 @@ flowchart LR
 
 | Problem | What I changed | Commit |
 |---|---|---|
+| My AI coach kept telling me I was losing about 1 lb a week when my weight was flat. Daily scale swings and a lagging 14-day average fed it a misleading number, and the model repeated it. It took three rounds to fix. | Compute the pace in code, not in the model: a [7-day rolling rate](https://github.com/parkerhayashi/kova/blob/391b18e5fa0bdfb4be32f7b8e650dc1e11432a5c/lib/cut-coach.ts#L235-L242) with 3-day windows to mute single-day spikes, and anything under 0.3 lb a week counts as flat. The model gets that number plus a [hard rule](https://github.com/parkerhayashi/kova/blob/391b18e5fa0bdfb4be32f7b8e650dc1e11432a5c/lib/cut-coach.ts#L664-L672) never to claim a loss on a flat week, and a rules-based fallback takes over if the AI call fails or times out. | [`2098c3d`](https://github.com/parkerhayashi/kova/commit/2098c3d), [`b51c7d2`](https://github.com/parkerhayashi/kova/commit/b51c7d2), [`00768a9`](https://github.com/parkerhayashi/kova/commit/00768a9) |
 | Weigh-ins saved onto the wrong day and wiped it, from time-zone shifts and the iOS date picker | Resolve "today" on the server in my time zone; treat calendar dates and timestamps as different types | [`264baf8`](https://github.com/parkerhayashi/kova/commit/264baf8), [`d70a1bb`](https://github.com/parkerhayashi/kova/commit/d70a1bb) |
 | Photo capture kept failing: model retired, numbers returned as strings, strict JSON mode rejected my schema | Parse and validate the model's output on the server instead of relying on the API's strict mode | [`9091c44`](https://github.com/parkerhayashi/kova/commit/9091c44), [`56e3ceb`](https://github.com/parkerhayashi/kova/commit/56e3ceb) |
 | Duplicate runs: I first ranked manual logs above Garmin | Flipped to Garmin first, and made the better record take over the existing row | [`c2102a5`](https://github.com/parkerhayashi/kova/commit/c2102a5), [`3229410`](https://github.com/parkerhayashi/kova/commit/3229410) |
 | A data route was reachable without logging in: the login check skipped every `/api/sync` path, assuming all were crons | Exempt exact paths only, and make cron routes refuse everything in production without a secret | [`67060e3`](https://github.com/parkerhayashi/kova/commit/67060e3) |
-| Moving one run rebuilt the whole week and pulled the next run forward | Re-plan with as little change as possible, pushing sessions later, spaced around everything I've logged | [`a2e6f73`](https://github.com/parkerhayashi/kova/commit/a2e6f73) |
 
 ---
 
@@ -131,6 +131,7 @@ flowchart LR
 
 ## What I'd improve next
 
+- **Open it to other people.** Kova is built for one user today: no table has a user id, one shared password protects the app, and my Garmin and Hevy keys are app-wide settings. Opening it up means real accounts, a `user_id` on every table with row-level security policies per user (security is already switched on, with no policies yet), each person connecting their own Garmin and Hevy, and limits on AI usage per user.
 - **Tests.** There's no automated test suite yet. The scheduler, the fuel math and run de-duplication are pure functions, so they're the first thing I'd put under tests.
 - **Scoped, audited AI access.** Give each of Muse's write routes its own permission, and log every write it makes.
 - **Error handling.** Many database reads treat a failed query as "no data" instead of surfacing the error.
@@ -140,7 +141,7 @@ flowchart LR
 
 ## How I built it
 
-I used AI coding agents (Cursor, then Claude Code) to write most of the code; every commit says so in its co-author line. I decided what to build and why, designed the data model, made the tradeoffs above, and checked every change against my own real data. When an agent's first version was wrong, I caught it and redirected it. The re-planning fix above is an example.
+I used AI coding agents (Cursor, then Claude Code) to write most of the code; every commit says so in its co-author line. I decided what to build and why, designed the data model, made the tradeoffs above, and checked every change against my own real data. When the result was wrong, I caught it and pushed until the fix held. The coach misreading my weight trend took three rounds.
 
 ---
 
