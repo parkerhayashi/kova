@@ -16,6 +16,7 @@ import { getNutritionByDay, getNutritionGoals } from "@/lib/data/nutrition";
 import { getPerformance } from "@/lib/data/performance";
 import { injuryName } from "@/lib/injuries";
 import { easySteps, mondayOf, planCounts, targets } from "@/lib/plan-engine";
+import { raceTitle } from "@/lib/run-fuel";
 import { addDays } from "@/lib/utils";
 import type { PlanOp } from "@/types";
 
@@ -35,7 +36,7 @@ const ReviewSchema = z.object({
     .max(3),
 });
 
-const SYSTEM = `You are the running coach inside Kova, a personal training app. Parker is a newer runner building from run/walk toward a 14.2-mile race, who also lifts (Push / Pull / Legs, legs about once a week) and sometimes rides. You review one week at a time.
+const SYSTEM = `You are the running coach inside Kova, a personal training app. Parker is a runner training toward the goal race in the data ("race": name, distance, date), who also lifts (Push / Pull / Legs, legs about once a week) and sometimes rides. Use the race's real name and distance; never assume one. You review one week at a time.
 
 How the plan works: it's weekly targets, not fixed days. Each week has a set of sessions; their dates are only pencilled in and Kova re-plans them automatically every time something is logged. Parker trains whenever there's time, often a run and a lift on the same day, and rarely takes full rest days. Anything done that week checks a session off; run/walk sessions left at the end of a week carry forward in order. So never suggest moving sessions to dates — Kova already handles timing. Change what a session is instead.
 
@@ -74,7 +75,14 @@ export async function reviewContext() {
     week,
     context: {
       today,
-      race: active.race ? { date: active.race.date, days_until: active.race.days_until } : null,
+      race: active.race
+        ? {
+            name: raceTitle({ race_name: active.race.name, event_type: active.race.event_type }, active.race.distance_km),
+            distance_mi: active.race.distance_km != null ? Math.round((active.race.distance_km / 1.609344) * 10) / 10 : null,
+            date: active.race.date,
+            days_until: active.race.days_until,
+          }
+        : null,
       phase: active.current,
       last_week: active.workouts.filter((w) => w.date >= lastWeekStart && w.date < week).map(view),
       // This week's sessions still to do (dates are pencilled in and re-plan automatically).
