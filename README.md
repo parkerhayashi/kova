@@ -1,6 +1,6 @@
 # Kova
 
-Kova is my personal health app. It pulls my Garmin watch, my Hevy lifting log and my food logging into one place, then uses that data to plan my training for a 14.2-mile race in April 2027: what to run this week, how many carbs a long run needs, and how recovered I am.
+Kova is my personal health app. It pulls my Garmin watch, my Hevy lifting log and my food logging into one place, then uses that data to plan my running as I build toward the Berlin Marathon next year: what to run this week, how many carbs a long run needs, and how recovered I am.
 
 I built it because my training, sleep and nutrition lived in separate apps that never talked to each other. It runs on Vercel and is installed on my iPhone as a web app (PWA). One user: me.
 
