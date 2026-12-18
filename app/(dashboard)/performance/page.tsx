@@ -180,7 +180,12 @@ export default async function PerformancePage() {
               </li>
             ))}
           </ul>
-          <p className="text-text-muted text-xs">From the predicted 5K. While you&apos;re on run/walk, go by heart rate (Z2) for easy runs.</p>
+          <p className="text-text-muted text-xs">
+            {p.paceZoneBasis === "easy_runs"
+              ? "From your recent easy runs (mostly Z2–Z3), which say you're fitter than your best logged effort. A 5K test would sharpen them."
+              : "From the predicted 5K."}{" "}
+            Go by heart rate (Z2) for easy runs.
+          </p>
         </Card>
       ) : null}
 

@@ -99,9 +99,13 @@ export async function GET(request: NextRequest) {
                 kind: w.kind,
                 title: w.title,
                 phase: w.phase,
+                // Easy / long runs are planned in miles (duration is then an estimate); tempo is timed.
+                distance_km: w.distance_km,
                 duration_min: w.duration_min,
-                // Time-based easy / long runs: rough distance at the current easy pace.
+                // Timed easy / long runs: rough distance at the current easy pace.
                 est_km: w.est_km,
+                // Distance-based easy / long runs: rough time at the current easy pace.
+                est_min: w.est_min,
                 state: w.state,
                 actual: w.actual,
                 steps: w.steps,

@@ -14,12 +14,14 @@
 import { addDays, daysBetween } from "@/lib/utils";
 import {
   dayRange,
-  easySteps,
+  easyRunFields,
   liftNotes,
   liftTitle,
   mondayOf,
   parseRunWalk,
   planCounts,
+  planPace,
+  resizeRun,
   runWalkSteps,
   scheduleWeek,
   stepsMinutes,
@@ -68,6 +70,7 @@ export function proposeChanges(input: AdaptInput): Proposal[] {
   const upcoming = workouts.filter((w) => w.state === "upcoming" || w.state === "today");
   const within = (w: PlanWorkout, days: number) => w.date >= today && w.date <= addDays(today, days);
   const worstLower = input.injuries.filter((i) => i.lower).sort((a, b) => b.severity - a.severity)[0];
+  const pace = planPace(workouts);
 
   // 1. Injury 4+: swap the next week's runs for easy rides.
   if (worstLower && worstLower.severity >= 4) {
@@ -83,6 +86,7 @@ export function proposeChanges(input: AdaptInput): Proposal[] {
           changes: {
             sport: "ride",
             kind: "endurance",
+            distance_km: null,
             title: `Easy ride (instead of run) · ${Math.round(w.duration_min ?? 40)} min`,
             steps: [{ label: "Easy ride", minutes: Math.round(w.duration_min ?? 40), target: input.easyTarget }],
             notes: `Was: ${w.title}`,
@@ -101,12 +105,8 @@ export function proposeChanges(input: AdaptInput): Proposal[] {
         ops: quality.map((w) => ({
           op: "update",
           id: w.id,
-          changes: {
-            kind: "easy",
-            title: `Easy run · ${Math.round(w.duration_min ?? 30)} min`,
-            steps: easySteps(Math.round(w.duration_min ?? 30), input.easyTarget),
-            notes: `Was: ${w.title}`,
-          },
+          // Same time on feet, as an easy run in miles.
+          changes: { ...easyRunFields((w.duration_min ?? 30) / pace, pace, input.easyTarget), notes: `Was: ${w.title}` },
         })),
       });
     }
@@ -150,14 +150,11 @@ export function proposeChanges(input: AdaptInput): Proposal[] {
         key: `ramp:${today}`,
         title: "Trim the next few runs by 20%",
         reason: `Load ratio is ${input.ratio} (above 1.5) — fatigue is outpacing fitness, a common injury-risk pattern.`,
-        ops: runs.map((w) => {
-          const minutes = Math.round((w.duration_min ?? 30) * 0.8);
-          return {
-            op: "update",
-            id: w.id,
-            changes: { duration_min: minutes, title: w.title.replace(/· \d+ min/, `· ${minutes} min`) },
-          };
-        }),
+        ops: runs.map((w) => ({
+          op: "update",
+          id: w.id,
+          changes: resizeRun(w, { km: w.distance_km ? w.distance_km * 0.8 : null, minutes: (w.duration_min ?? 30) * 0.8 }),
+        })),
       });
     }
   }

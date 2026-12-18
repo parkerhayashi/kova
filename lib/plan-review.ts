@@ -15,7 +15,7 @@ import { getInsights } from "@/lib/data/insights";
 import { getNutritionByDay, getNutritionGoals } from "@/lib/data/nutrition";
 import { getPerformance } from "@/lib/data/performance";
 import { injuryName } from "@/lib/injuries";
-import { easySteps, mondayOf, planCounts, targets } from "@/lib/plan-engine";
+import { easyRunFields, KM_PER_MI, mondayOf, planCounts, planPace, resizeRun, targets } from "@/lib/plan-engine";
 import { raceTitle } from "@/lib/run-fuel";
 import { addDays } from "@/lib/utils";
 import type { PlanOp } from "@/types";
@@ -25,7 +25,9 @@ export const PLAN_REVIEW_MODEL = "claude-opus-5-5";
 const ChangeSchema = z.object({
   workout_id: z.string(),
   action: z.enum(["shorten", "make_easy", "skip", "swap_to_ride"]),
-  /** For shorten: new duration in minutes. */
+  /** For shorten, distance runs (distance_mi set): new distance in miles. */
+  distance_mi: z.number().nullable(),
+  /** For shorten, timed sessions (tempo, intervals, lifts, rides): new duration in minutes. */
   duration_min: z.number().nullable(),
 });
 
@@ -43,7 +45,7 @@ How the plan works: it's weekly targets, not fixed days. Each week has a set of 
 Write "summary" as 2–4 plain sentences: what last week showed (sessions done vs planned, Recovery, load, injuries, nutrition) and the focus for this week. Be specific with numbers from the data. No hype.
 
 Propose at most 3 suggestions, only when the data supports a change — an empty list is a good answer when the plan fits. Each suggestion changes sessions in this_week by id:
-- shorten: set duration_min (never below 15)
+- shorten: for runs planned in miles (distance_mi set), set distance_mi (never below 2); for timed sessions, set duration_min (never below 15)
 - make_easy: turn a quality run (tempo / intervals) into an easy run
 - skip: drop a session from this week
 - swap_to_ride: replace a run with an easy ride (for lower-body pain)
@@ -62,6 +64,8 @@ export async function reviewContext() {
     sport: w.sport,
     kind: w.kind,
     title: w.title,
+    // Easy / long runs are planned in miles; duration is then an estimate.
+    distance_mi: w.distance_km ? Math.round((w.distance_km / KM_PER_MI) * 10) / 10 : null,
     duration_min: w.duration_min,
     state: w.state,
     actual: w.actual,
@@ -126,16 +130,22 @@ export function toOp(
   const minutes = Math.round(w.duration_min ?? 30);
   switch (change.action) {
     case "shorten": {
-      const d = change.duration_min != null ? Math.round(change.duration_min) : null;
       // Run/walk sessions are a fixed progression — the AI doesn't trim them.
-      return d != null && d >= 15 && d < minutes && !(w.sport === "run" && w.phase === "run_walk")
-        ? { op: "update", id: w.id, changes: { duration_min: d, title: w.title.replace(/· \d+ min/, `· ${d} min`) } }
+      if (w.sport === "run" && w.phase === "run_walk") return null;
+      if (w.distance_km) {
+        const km = change.distance_mi != null ? change.distance_mi * KM_PER_MI : null;
+        return km != null && km >= 2 * KM_PER_MI && km < w.distance_km ? { op: "update", id: w.id, changes: resizeRun(w, { km }) } : null;
+      }
+      const d = change.duration_min != null ? Math.round(change.duration_min) : null;
+      return d != null && d >= 15 && d < minutes ? { op: "update", id: w.id, changes: resizeRun(w, { minutes: d }) } : null;
+    }
+    case "make_easy": {
+      // Same time on feet, as an easy run in miles.
+      const pace = planPace([...byId.values()]);
+      return w.sport === "run" && ["tempo", "intervals"].includes(w.kind)
+        ? { op: "update", id: w.id, changes: { ...easyRunFields(minutes / pace, pace, easyTarget), notes: `Was: ${w.title}` } }
         : null;
     }
-    case "make_easy":
-      return w.sport === "run" && ["tempo", "intervals"].includes(w.kind)
-        ? { op: "update", id: w.id, changes: { kind: "easy", title: `Easy run · ${minutes} min`, steps: easySteps(minutes, easyTarget), notes: `Was: ${w.title}` } }
-        : null;
     case "skip":
       return { op: "skip", id: w.id };
     case "swap_to_ride":
@@ -146,6 +156,7 @@ export function toOp(
             changes: {
               sport: "ride",
               kind: "endurance",
+              distance_km: null,
               title: `Easy ride (instead of run) · ${minutes} min`,
               steps: [{ label: "Easy ride", minutes, target: easyTarget }],
               notes: `Was: ${w.title}`,

@@ -94,6 +94,8 @@ export type PlanPhase = "run_walk" | "base" | "build" | "peak" | "taper" | "race
 export interface WorkoutStep {
   label: string;
   minutes?: number | null;
+  /** Distance target (km) — easy / long runs and interval reps; shown in miles or metres. */
+  km?: number | null;
   /** Repeat the `steps` block this many times. */
   repeat?: number | null;
   steps?: WorkoutStep[] | null;
@@ -1052,4 +1054,6 @@ export interface CalendarEntry {
   state?: string;
   /** Time-based runs: estimated distance at the current easy pace. */
   est_km?: number | null;
+  /** Distance-based runs: estimated time at the current easy pace. */
+  est_min?: number | null;
 }

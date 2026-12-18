@@ -10,6 +10,7 @@ import { injuryName, injuryPenalty, isLowerBody } from "@/lib/injuries";
 import {
   dailyLoads,
   fitnessSeries,
+  fiveKFromEasyRuns,
   paceZonesFrom5k,
   predictRaces,
   recoveryScore,
@@ -55,6 +56,8 @@ export type PerformanceData = {
   vo2max: { date: string; value: number }[];
   predictions: ReturnType<typeof predictRaces> & { raceKey: string | null };
   paceZones: PaceZone[] | null;
+  /** What the zones come from: the predicted 5K, or recent easy runs when those say you're fitter. */
+  paceZoneBasis: "effort" | "easy_runs" | null;
   hrZones: GarminHrZones | null;
   estimatedDays: number;
 };
@@ -220,6 +223,13 @@ export const getPerformance = cache(async function getPerformance(days = 90): Pr
       : [];
   const predictions = { ...predictRaces(efforts, today, raceExtra), raceKey: raceExtra.length ? "race" : null };
   const fiveK = predictions.predictions.find((p) => p.key === "5k");
+  // Zones follow whichever says you're fitter: the best effort, or your recent easy runs.
+  const easyFiveK = fiveKFromEasyRuns(
+    runs
+      .filter((r) => r.date >= addDays(today, -28))
+      .map((r) => ({ distance_km: r.actual_distance_km, time_min: r.actual_duration_min, name: r.metrics?.activity_name ?? null, hr_zone_min: r.metrics?.hr_zone_min ?? null })),
+  );
+  const zoneFiveK = easyFiveK != null && (fiveK == null || easyFiveK < fiveK.minutes) ? easyFiveK : (fiveK?.minutes ?? null);
 
   return {
     today,
@@ -234,7 +244,8 @@ export const getPerformance = cache(async function getPerformance(days = 90): Pr
     weeklyZones,
     vo2max,
     predictions,
-    paceZones: fiveK ? paceZonesFrom5k(fiveK.minutes) : null,
+    paceZones: zoneFiveK != null ? paceZonesFrom5k(zoneFiveK) : null,
+    paceZoneBasis: zoneFiveK == null ? null : zoneFiveK === easyFiveK ? "easy_runs" : "effort",
     hrZones: ((zonesRes.data as { garmin_hr_zones?: GarminHrZones | null } | null)?.garmin_hr_zones ?? null),
     estimatedDays: fitness.filter((p) => loadByDate.get(p.date)?.estimated).length,
   };

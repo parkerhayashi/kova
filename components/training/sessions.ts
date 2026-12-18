@@ -31,3 +31,10 @@ export function entryText(e: CalendarEntry): string {
   return e.label;
 }
 
+
+/** "≈ 2.6 mi" for timed runs, "≈ 42 min" for runs planned in miles. */
+export function estLabel(e: { est_km?: number | null; est_min?: number | null }): string | null {
+  if (e.est_km) return `≈ ${formatDistance(e.est_km)}`;
+  if (e.est_min) return `≈ ${formatRunDuration(e.est_min)}`;
+  return null;
+}

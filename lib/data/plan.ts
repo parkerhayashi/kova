@@ -5,10 +5,11 @@ import { listHevyWorkoutsBetween } from "@/lib/data/hevy";
 import { getInjuries } from "@/lib/data/injuries";
 import { getTimezone } from "@/lib/data/oura";
 import { getPerformance } from "@/lib/data/performance";
+import { RUN_WALK_NAME } from "@/lib/performance";
 import { deletePlannedRun, getRecentEasyPace, getUpcomingRace, savePlannedRun, type UpcomingRace } from "@/lib/data/running";
 import { injuryName, isLowerBody } from "@/lib/injuries";
 import { proposeChanges, reconcile, reflowWeek, type AdaptWorkout, type Proposal, type WorkoutState } from "@/lib/plan-adapt";
-import { classifyLift, fuelRunType, generatePlan, mondayOf, planCounts, targets, type Booked, type EngineInput, type LiftKind, type RunWalkItem } from "@/lib/plan-engine";
+import { classifyLift, fuelRunType, generatePlan, mondayOf, planCounts, retarget, targets, type Booked, type EngineInput, type LiftKind, type RunWalkItem } from "@/lib/plan-engine";
 import { qualifiesForFueling, raceTitle } from "@/lib/run-fuel";
 import { addDays, daysBetween, formatIsoDateLabel, normalizeIsoDate, todayInTimezone } from "@/lib/utils";
 import type { ActualRun, PlanOp, PlanSettings, PlanSuggestion, PlanWorkout, TrainingPlan } from "@/types";
@@ -20,6 +21,8 @@ const FALLBACK_RACE_MIN_PER_MILE = 13;
 export type PlanWorkoutView = AdaptWorkout & {
   /** Time-based easy / long runs: roughly how far that is at your current easy pace. */
   est_km: number | null;
+  /** Distance-based easy / long runs: roughly how long that takes at your current easy pace. */
+  est_min: number | null;
   /** What was actually done, when matched. */
   actual: { title: string; minutes: number; source: "run" | "ride" | "lift" } | null;
 };
@@ -141,6 +144,7 @@ async function matchWorkouts(workouts: PlanWorkout[], today: string, planStart: 
       actual_kind: hit?.kind ?? null,
       actual: hit ? { title: hit.title, minutes: Math.round(hit.minutes), source: hit.sport } : null,
       est_km: null,
+      est_min: null,
     };
   });
   const logged: Booked[] = pool.map((d) => ({
@@ -186,13 +190,17 @@ async function buildActivePlan(): Promise<ActivePlan | null> {
     db.from("plan_reviews").select("week_start, summary").eq("plan_id", loaded.plan.id).order("week_start", { ascending: false }).limit(1).maybeSingle(),
     getUpcomingRace(today),
   ]);
-  const pace = await getEstimatePace();
+  const [pace, perf] = await Promise.all([getEstimatePace(), getPerformance(90)]);
+  // Upcoming sessions show targets from today's zones (stored ones go stale as fitness changes).
+  const t = targets({ paceZones: perf.paceZones, hrFloors: perf.hrZones?.floors ?? null });
   const workouts = matched.workouts.map((w) => ({
     ...w,
+    steps: w.state === "upcoming" || w.state === "today" ? retarget(w.steps, t) : w.steps,
     est_km:
       w.sport === "run" && ESTIMATED_KINDS.has(w.kind) && w.duration_min && !w.distance_km && pace > 0
         ? Math.round((w.duration_min / pace) * 10) / 10
         : null,
+    est_min: w.sport === "run" && ESTIMATED_KINDS.has(w.kind) && w.distance_km && pace > 0 ? Math.round(w.distance_km * pace) : null,
   }));
   const { logged } = matched;
   const rows = (sugg.data as PlanSuggestion[]) ?? [];
@@ -272,7 +280,6 @@ export async function reconcilePlan(opts: { dryRun?: boolean } = {}): Promise<nu
 export type CreatePlanInput = { settings: PlanSettings; include_run_walk: boolean };
 
 /** Run names like "5/1 Easy Run" are run/walks; a plain "Running" is continuous. */
-const RUN_WALK_NAME = /\b\d+(?:\.\d+)?\s*[/:]\s*\d+(?:\.\d+)?\b|run\s*\/\s*walk/i;
 
 /**
  * Everything a new plan is built from — read-only, so it can be previewed.
@@ -296,16 +303,20 @@ async function planInputs(input: CreatePlanInput) {
   const weekStartDay = mondayOf(start);
 
   const db = createServiceClient();
-  const [queueRes, perf, recentRes, lifts, rides] = await Promise.all([
+  const [queueRes, perf, recentRes, lifts, rides, easyPace] = await Promise.all([
     input.include_run_walk
       ? db.from("training_plan_runs").select("run_type, distance_km, duration_min, notes").is("actual_run_id", null).order("position")
       : Promise.resolve({ data: [] }),
     getPerformance(90),
-    db.from("actual_runs").select("date, actual_duration_min, metrics").gte("date", addDays(today, -21)).lte("date", today),
+    db.from("actual_runs").select("date, actual_duration_min, actual_distance_km, metrics").gte("date", addDays(today, -21)).lte("date", today),
     weekStartDay <= today ? listHevyWorkoutsBetween(weekStartDay, today) : Promise.resolve([]),
     weekStartDay <= today ? getGarminActivitiesBetween(weekStartDay, today, "cycling") : Promise.resolve([]),
+    getEstimatePace(),
   ]);
-  const recent = ((recentRes.data as Pick<ActualRun, "date" | "actual_duration_min" | "metrics">[]) ?? []).map((r) => ({ ...r, date: day(r.date) }));
+  const recent = ((recentRes.data as Pick<ActualRun, "date" | "actual_duration_min" | "actual_distance_km" | "metrics">[]) ?? []).map((r) => ({
+    ...r,
+    date: day(r.date),
+  }));
   const continuous = recent.filter((r) => !RUN_WALK_NAME.test(r.metrics?.activity_name ?? ""));
   const runWalk = (queueRes.data as RunWalkItem[]) ?? [];
   const predicted = perf.predictions.predictions.find((p) => p.key === "race")?.minutes;
@@ -323,7 +334,8 @@ async function planInputs(input: CreatePlanInput) {
     runWalk,
     paceZones: perf.paceZones,
     hrFloors: perf.hrZones?.floors ?? null,
-    startLongMin: runWalk.length ? null : Math.max(0, ...continuous.map((r) => r.actual_duration_min)) || null,
+    startLongKm: runWalk.length ? null : Math.max(0, ...continuous.map((r) => r.actual_distance_km ?? 0)) || null,
+    easyPace,
     doneFirstWeek: {
       runs: recent.filter((r) => r.date >= weekStartDay).length,
       lifts: lifts.filter((w) => w.date && w.date >= weekStartDay).length,

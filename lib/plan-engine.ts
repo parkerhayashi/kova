@@ -6,10 +6,12 @@
  *
  * 1. Run/walk block: the remaining sessions of the current run/walk
  *    progression, in order, N per week. Each becomes steps.
- * 2. Continuous phase to race day: base → build → peak → taper. Long run ramps
- *    toward ~80% of race time with a cutback every 4th week; easy runs grow;
- *    one quality session a week (strides → tempo / intervals → sustained
- *    tempo). Targets come from pace / HR zones.
+ * 2. Continuous phase to race day: base → build → peak → taper, planned in
+ *    miles. The long run ramps toward about race distance (capped at ~150 min
+ *    of easy running) with a cutback every 4th week; easy runs grow; weekly
+ *    miles rise at most ~10% a week. One quality session a week (strides →
+ *    tempo / intervals → sustained tempo): tempo work is in minutes, interval
+ *    reps in metres. Targets come from pace / HR zones.
  * 3. Lifts (Push / Pull / Legs) and rides; legs once a week by default,
  *    never the day before a long or quality run; taper and race week lighten
  *    everything.
@@ -40,10 +42,12 @@ export type EngineInput = {
   /** Garmin HR zone floors (Z1–Z5). */
   hrFloors: number[] | null;
   /**
-   * Starting long run (min) when there's no run/walk block — from the
-   * longest recent continuous run, so the first continuous week isn't a jump.
+   * Starting long run (km) when there's no run/walk block — from the longest
+   * recent continuous run, so the first continuous week isn't a jump.
    */
-  startLongMin?: number | null;
+  startLongKm?: number | null;
+  /** Current easy pace (min/km) — turns miles into estimated minutes. */
+  easyPace?: number | null;
   /** Sessions already logged in the plan's first week before it starts (they count toward that week). */
   doneFirstWeek?: { runs: number; lifts: number; rides: number };
 };
@@ -58,7 +62,98 @@ export function weekday(iso: string): number {
 
 export const mondayOf = (iso: string) => addDays(iso, -weekday(iso));
 
-const round5 = (n: number) => Math.max(5, Math.round(n / 5) * 5);
+
+// ---------------------------------------------------------------------------
+// Distance — easy / long runs are planned in miles (tempo work stays in minutes)
+// ---------------------------------------------------------------------------
+
+export const KM_PER_MI = 1.609344;
+/** Easy pace (min/km) when there's no recent run to go on — about 12:00/mi. */
+export const DEFAULT_EASY_PACE = 7.5;
+const r2 = (n: number) => Math.round(n * 100) / 100;
+/** Nearest half mile, in km (at least `minMi`). `down` rounds down instead. */
+export function halfMiKm(km: number, minMi = 1, down = false): number {
+  const half = (km / KM_PER_MI) * 2;
+  return r2((Math.max(minMi * 2, down ? Math.floor(half + 1e-9) : Math.round(half)) / 2) * KM_PER_MI);
+}
+/** "3 mi", "3.5 mi". */
+export const fmtMi = (km: number) => `${Math.round((km / KM_PER_MI) * 10) / 10} mi`;
+/** "800 m" for short reps, miles otherwise. */
+export const fmtStepKm = (km: number) => (km < 1.5 ? `${Math.round(km * 10) * 100} m` : fmtMi(km));
+const approxMi = (km: number) => `≈${Math.round((km / KM_PER_MI) * 2) / 2} mi`;
+
+/** Midpoint of a pace zone, in min/km. */
+function zonePace(zones: PaceZone[] | null, key: string): number | null {
+  const z = zones?.find((p) => p.key === key);
+  return z ? (z.min_per_mile[0] + z.min_per_mile[1]) / 2 / KM_PER_MI : null;
+}
+
+/** Easy pace a plan was built with (min/km): median of its distance-based easy / long runs. */
+export function planPace(workouts: Pick<PlanWorkout, "sport" | "kind" | "duration_min" | "distance_km">[]): number {
+  const paces = workouts
+    .filter((w) => w.sport === "run" && (w.kind === "easy" || w.kind === "long") && w.distance_km && w.duration_min)
+    .map((w) => w.duration_min! / w.distance_km!)
+    .sort((a, b) => a - b);
+  return paces.length ? paces[Math.floor(paces.length / 2)]! : DEFAULT_EASY_PACE;
+}
+
+const STRIDES: WorkoutStep = {
+  label: "Strides",
+  repeat: 6,
+  steps: [{ label: "Stride", minutes: 0.33, target: "relaxed fast" }, { label: "Walk back", minutes: 0.5 }],
+};
+
+/** An easy run of `km`, optionally with strides after it. */
+export function easyKmSteps(km: number, easy: string | null, strides = false): WorkoutStep[] {
+  return [{ label: "Easy run", km, target: easy }, ...(strides ? [STRIDES] : [])];
+}
+
+/**
+ * Fields for a distance-based easy run (also what "make it easy" turns a
+ * quality session into). Time is an estimate at `pace`, for scheduling and fuel.
+ */
+export function easyRunFields(km: number, pace: number, easy: string | null, opts: { strides?: boolean; label?: string } = {}) {
+  const d = halfMiKm(km);
+  return {
+    kind: "easy",
+    title: `${opts.label ?? (opts.strides ? "Easy + strides" : "Easy run")} · ${fmtMi(d)}`,
+    duration_min: Math.round(d * pace + (opts.strides ? 4 : 0)),
+    distance_km: d,
+    steps: easyKmSteps(d, easy, opts.strides),
+  };
+}
+
+/**
+ * Resize a run to `km` (distance-based) or `minutes` (time-based): updates the
+ * title, the estimated time and the steps. Distance runs change their first
+ * distance step, so a steady finish keeps its length.
+ */
+export function resizeRun(
+  w: Pick<PlanWorkout, "title" | "duration_min" | "distance_km" | "steps">,
+  size: { km?: number | null; minutes?: number | null },
+): Partial<Pick<PlanWorkout, "title" | "duration_min" | "distance_km" | "steps">> {
+  if (w.distance_km && size.km) {
+    const km = halfMiKm(size.km);
+    const diff = km - w.distance_km;
+    let applied = false;
+    const steps = (w.steps ?? []).map((s) => {
+      if (applied || s.km == null || s.repeat) return s;
+      applied = true;
+      return { ...s, km: r2(Math.max(0.8, s.km + diff)) };
+    });
+    return {
+      distance_km: km,
+      duration_min: w.duration_min ? Math.round((w.duration_min * km) / w.distance_km) : null,
+      title: w.title.replace(/· [\d.]+ mi/, `· ${fmtMi(km)}`),
+      steps,
+    };
+  }
+  if (size.minutes) {
+    const minutes = Math.round(size.minutes);
+    return { duration_min: minutes, title: w.title.replace(/· \d+ min/, `· ${minutes} min`) };
+  }
+  return {};
+}
 
 // ---------------------------------------------------------------------------
 // Targets
@@ -90,6 +185,32 @@ export function targets(input: Pick<EngineInput, "paceZones" | "hrFloors">) {
 // ---------------------------------------------------------------------------
 // Steps
 // ---------------------------------------------------------------------------
+
+const TARGET_BY_LABEL: Record<string, keyof ReturnType<typeof targets>> = {
+  "Easy run": "easy",
+  "Long easy run": "easy",
+  Easy: "easy",
+  Run: "easy",
+  "Continuous run": "easy",
+  "Easy ride": "easy",
+  "Steady finish": "steady",
+  Threshold: "threshold",
+  "Continuous tempo": "threshold",
+  Hard: "interval",
+};
+
+/**
+ * Steps with today's targets: pace and HR targets are stored when a plan is
+ * made, so re-read them from the current zones as your numbers change.
+ */
+export function retarget(steps: WorkoutStep[] | null, t: ReturnType<typeof targets>): WorkoutStep[] | null {
+  return (
+    steps?.map((s) => {
+      const key = TARGET_BY_LABEL[s.label];
+      return { ...s, ...(key ? { target: t[key] } : {}), ...(s.steps ? { steps: retarget(s.steps, t) } : {}) };
+    }) ?? null
+  );
+}
 
 /** "5 min run / 1 min walk" → { run: 5, walk: 1 }. */
 export function parseRunWalk(notes: string | null): { run: number; walk: number } | null {
@@ -211,6 +332,7 @@ export type PlanPreview = {
   runWalkEnd: string | null;
   phases: { phase: PlanPhase; start: string; end: string }[];
   peakLongRunMin: number;
+  peakLongRunKm: number;
 };
 
 /** Weekly targets from settings (legacy weekday plans fall back to their day counts). */
@@ -433,16 +555,25 @@ export function generatePlan(input: EngineInput): PlanPreview {
   const baseWeeks = Math.max(0, nWeeks - taperWeeks - peakWeeks - buildWeeks);
   const phaseOf = (w: number): PlanPhase =>
     w < baseWeeks ? "base" : w < baseWeeks + buildWeeks ? "build" : w < baseWeeks + buildWeeks + peakWeeks ? "peak" : "taper";
+  const pace = input.easyPace && input.easyPace > 0 ? input.easyPace : DEFAULT_EASY_PACE;
   const rwLongs = drafts.filter((w) => w.kind.startsWith("long")).map((w) => w.duration_min ?? 0);
   // Long runs ramp from the run/walk block's last long session, else from the
-  // longest recent continuous run (+5 min), else 45 min.
-  const lastRwLong = rwLongs.length
-    ? Math.max(45, ...rwLongs)
-    : input.startLongMin
-      ? Math.max(25, round5(input.startLongMin + 5))
-      : 45;
-  const peakLong = Math.min(150, Math.max(lastRwLong + 20, Math.round(race.estimate_min * 0.8)));
+  // longest recent continuous run (+½ mi), else 45 min of easy running.
+  const startLongKm = rwLongs.length
+    ? halfMiKm(Math.max(45, ...rwLongs) / pace, 2)
+    : input.startLongKm
+      ? halfMiKm(input.startLongKm + KM_PER_MI / 2, 2)
+      : halfMiKm(45 / pace, 2);
+  // Peak long run ≈ the race distance up to a half marathon (6 mi for 10K and
+  // shorter); past that, at least a half marathon or ¾ of the race (a 14.2 mi
+  // double → 13 mi, a marathon → ~20 mi). Never more than ~150 min of easy running.
+  const raceLong =
+    race.km <= 10.5 ? Math.max(race.km * 1.5, 6 * KM_PER_MI) : race.km <= 21.2 ? race.km : Math.max(21.1, race.km * 0.75);
+  const peakLongKm = halfMiKm(Math.min(150 / pace, Math.max(startLongKm + 2 * KM_PER_MI, raceLong)), 2);
   const rampWeeks = Math.max(1, baseWeeks + buildWeeks);
+  /** Last full (non-cutback) week's miles, unrounded — the base for the ~10% cap. */
+  let prevWeekKm = 0;
+  let prevLongKm = 0;
 
   const phases: PlanPreview["phases"] = [];
   if (rwWeeks) phases.push({ phase: "run_walk", start: input.start, end: addDays(weeks[rwWeeks - 1]!, 6) });
@@ -455,50 +586,62 @@ export function generatePlan(input: EngineInput): PlanPreview {
     const cutback = phase !== "taper" && w > 0 && (w + 1) % 4 === 0;
     const taperFactor = phase === "taper" ? (w === nWeeks - 1 ? 0.6 : 0.75) : 1;
     const ramp = Math.min(1, w / Math.max(1, rampWeeks - 1));
-    let longMin = phase === "peak" ? peakLong : lastRwLong + (peakLong - lastRwLong) * ramp;
-    let easyMin = 30 + 15 * ramp;
-    if (cutback) {
-      longMin *= 0.75;
-      easyMin *= 0.85;
+    let longKm = phase === "peak" ? peakLongKm : startLongKm + (peakLongKm - startLongKm) * ramp;
+    let easyKm = (30 + 15 * ramp) / pace;
+    // Miles rise at most ~10% a week (judged on a full week: the long run plus
+    // the other runs as easy), on unrounded numbers so rounding can't compound.
+    // Cutbacks and the taper come off the capped week.
+    const fullWeek = (l: number, e: number) => l + e * Math.max(0, c.runs - 1);
+    if (phase !== "taper") {
+      // …and the long run grows at most a mile a week.
+      if (prevLongKm > 0) longKm = Math.min(longKm, prevLongKm + KM_PER_MI);
+      if (prevWeekKm > 0) {
+        const cap = Math.max(prevWeekKm * 1.1, prevWeekKm + KM_PER_MI / 2);
+        const total = fullWeek(longKm, easyKm);
+        if (total > cap) {
+          longKm *= cap / total;
+          easyKm *= cap / total;
+        }
+      }
+      if (!cutback) {
+        prevWeekKm = fullWeek(longKm, easyKm);
+        prevLongKm = longKm;
+      }
     }
-    longMin = round5(longMin * taperFactor);
-    easyMin = round5(easyMin * taperFactor);
+    if (cutback) {
+      longKm *= 0.75;
+      easyKm *= 0.85;
+    }
+    longKm = halfMiKm(longKm * taperFactor, 2);
+    easyKm = halfMiKm(easyKm * taperFactor, 2);
     const n = scaled(c.runs, monday);
     if (n === 0) return;
+    const longMin = Math.round(longKm * pace);
+    const steady = halfMiKm(Math.min(2 * KM_PER_MI, longKm / 4));
     const steadyFinish = phase === "peak" && longMin >= 60;
     drafts.push({
       week: monday,
       sport: "run",
       kind: "long",
-      title: `Long run · ${longMin} min`,
+      title: `Long run · ${fmtMi(longKm)}`,
       phase,
       duration_min: longMin,
-      distance_km: null,
+      distance_km: longKm,
       steps: steadyFinish
         ? [
-            { label: "Easy", minutes: longMin - 15, target: t.easy },
-            { label: "Steady finish", minutes: 15, target: t.steady },
+            { label: "Easy", km: r2(longKm - steady), target: t.easy },
+            { label: "Steady finish", km: steady, target: t.steady },
           ]
-        : [{ label: "Long easy run", minutes: longMin, target: t.easy }],
+        : [{ label: "Long easy run", km: longKm, target: t.easy }],
       notes: longMin >= 75 ? "Fuel: take gels from ~45 min (Kova adds the carbs to that day's target)." : null,
     });
     for (let k = 1; k < n; k++) {
       if (k === 1 && !cutback && n >= 2) {
-        const { date: _d, ...q } = qualitySession(monday, phase, w - baseWeeks, easyMin, t);
+        const { date: _d, ...q } = qualitySession(monday, phase, w - baseWeeks, easyKm, pace, t, input.paceZones);
         void _d;
         drafts.push({ ...q, week: monday });
       } else {
-        drafts.push({
-          week: monday,
-          sport: "run",
-          kind: "easy",
-          title: `Easy run · ${easyMin} min`,
-          phase,
-          duration_min: easyMin,
-          distance_km: null,
-          steps: easySteps(easyMin, t.easy),
-          notes: null,
-        });
+        drafts.push({ week: monday, sport: "run", phase, notes: null, ...easyRunFields(easyKm, pace, t.easy) });
       }
     }
   });
@@ -510,13 +653,9 @@ export function generatePlan(input: EngineInput): PlanPreview {
       drafts.push({
         week: raceWeek,
         sport: "run",
-        kind: "easy",
-        title: "Shakeout · 20 min",
         phase: "race",
-        duration_min: 20,
-        distance_km: null,
-        steps: easySteps(20, t.easy, true),
         notes: "Keep it short and easy.",
+        ...easyRunFields(2 * KM_PER_MI, pace, t.easy, { strides: true, label: "Shakeout" }),
       });
     }
   }
@@ -599,7 +738,7 @@ export function generatePlan(input: EngineInput): PlanPreview {
 
   out.sort((a, b) => a.date.localeCompare(b.date) || sportOrder(a.sport) - sportOrder(b.sport));
   const rwDates = out.filter((w) => w.phase === "run_walk").map((w) => w.date).sort();
-  return { workouts: out, runWalkEnd: rwDates.at(-1) ?? null, phases, peakLongRunMin: peakLong };
+  return { workouts: out, runWalkEnd: rwDates.at(-1) ?? null, phases, peakLongRunMin: Math.round(peakLongKm * pace), peakLongRunKm: peakLongKm };
 }
 
 const sportOrder = (s: PlanSport) => (s === "run" ? 0 : s === "ride" ? 1 : 2);
@@ -608,74 +747,57 @@ function qualitySession(
   date: string,
   phase: PlanPhase,
   buildWeek: number,
-  easyMin: number,
+  easyKm: number,
+  pace: number,
   t: ReturnType<typeof targets>,
+  zones: PaceZone[] | null,
 ): Omit<GeneratedWorkout, "week_index"> {
   if (phase === "base") {
-    return {
-      date,
-      sport: "run",
-      kind: "easy",
-      title: `Easy + strides · ${easyMin} min`,
-      phase,
-      duration_min: easyMin,
-      distance_km: null,
-      steps: easySteps(easyMin, t.easy, true),
-      notes: null,
-    };
+    return { date, sport: "run", phase, notes: null, ...easyRunFields(easyKm, pace, t.easy, { strides: true }) };
   }
-  if (phase === "taper") {
+  // Tempo work is timed — effort for a set time, whatever the day's pace.
+  // The title carries a rough distance at threshold pace (jogs at easy pace).
+  // Zones from easy-only efforts can sit slower than easy pace; never estimate slower than 90% of it.
+  const threshold = Math.min(zonePace(zones, "threshold") ?? Infinity, pace * 0.9);
+  const tempo = (title: string, reps: number, mins: number): Omit<GeneratedWorkout, "week_index"> => {
+    const jog = reps > 1 ? 2 : 0;
+    const km = reps * (mins / threshold + jog / pace);
     return {
       date,
       sport: "run",
       kind: "tempo",
-      title: "Tempo 2 × 8 min",
+      title: `${title} · ${approxMi(km)}`,
       phase,
-      duration_min: 20,
+      duration_min: reps * (mins + jog),
       distance_km: null,
-      steps: [{ label: "Tempo", repeat: 2, steps: [{ label: "Threshold", minutes: 8, target: t.threshold }, { label: "Easy jog", minutes: 2 }] }],
+      steps:
+        reps > 1
+          ? [{ label: "Tempo", repeat: reps, steps: [{ label: "Threshold", minutes: mins, target: t.threshold }, { label: "Easy jog", minutes: jog }] }]
+          : [{ label: "Continuous tempo", minutes: mins, target: t.threshold }],
       notes: null,
     };
-  }
-  if (phase === "peak") {
-    const work = 20;
-    return {
-      date,
-      sport: "run",
-      kind: "tempo",
-      title: `Tempo ${work} min`,
-      phase,
-      duration_min: work,
-      distance_km: null,
-      steps: [{ label: "Continuous tempo", minutes: work, target: t.threshold }],
-      notes: null,
-    };
-  }
+  };
+  if (phase === "taper") return tempo("Tempo 2 × 8 min", 2, 8);
+  if (phase === "peak") return tempo("Tempo 20 min", 1, 20);
   // Build: alternate tempo and intervals, growing.
   if (buildWeek % 2 === 0) {
     const [reps, mins] = buildWeek < 2 ? [2, 8] : buildWeek < 4 ? [3, 8] : [3, 10];
-    return {
-      date,
-      sport: "run",
-      kind: "tempo",
-      title: `Tempo ${reps} × ${mins} min`,
-      phase,
-      duration_min: reps * (mins + 2),
-      distance_km: null,
-      steps: [{ label: "Tempo", repeat: reps, steps: [{ label: "Threshold", minutes: mins, target: t.threshold }, { label: "Easy jog", minutes: 2 }] }],
-      notes: null,
-    };
+    return tempo(`Tempo ${reps} × ${mins} min`, reps, mins);
   }
+  // Interval reps are a distance (800 m), recoveries a time.
   const reps = buildWeek < 3 ? 5 : 6;
+  const rep = 0.8;
+  const interval = Math.min(zonePace(zones, "interval") ?? Infinity, pace * 0.8);
+  const km = reps * rep + (reps * 2) / pace;
   return {
     date,
     sport: "run",
     kind: "intervals",
-    title: `Intervals ${reps} × 3 min`,
+    title: `Intervals ${reps} × 800 m · ${approxMi(km)}`,
     phase,
-    duration_min: reps * 5,
+    duration_min: Math.round(reps * (rep * interval + 2)),
     distance_km: null,
-    steps: [{ label: "Intervals", repeat: reps, steps: [{ label: "Hard", minutes: 3, target: t.interval }, { label: "Easy jog", minutes: 2 }] }],
+    steps: [{ label: "Intervals", repeat: reps, steps: [{ label: "Hard", km: rep, target: t.interval }, { label: "Easy jog", minutes: 2 }] }],
     notes: null,
   };
 }

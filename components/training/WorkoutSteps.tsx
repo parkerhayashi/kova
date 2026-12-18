@@ -1,7 +1,10 @@
+import { fmtStepKm } from "@/lib/plan-engine";
 import type { WorkoutStep } from "@/types";
 
 const mins = (m: number | null | undefined) =>
   m == null ? null : m < 1 ? `${Math.round(m * 60)} s` : `${Math.round(m * 10) / 10} min`;
+/** A step's size: its distance (miles, or metres for short reps), else its time. */
+const size = (s: WorkoutStep) => (s.km != null ? fmtStepKm(s.km) : mins(s.minutes));
 
 /** Structured workout steps (repeats nested), readable on a phone mid-run. */
 export function WorkoutSteps({ steps }: { steps: WorkoutStep[] | null }) {
@@ -19,7 +22,7 @@ export function WorkoutSteps({ steps }: { steps: WorkoutStep[] | null }) {
                 {s.steps.map((c, j) => (
                   <li key={j} className="flex flex-wrap justify-between gap-x-3">
                     <span>
-                      {c.label} {mins(c.minutes) ? <span className="tabular-nums">· {mins(c.minutes)}</span> : null}
+                      {c.label} {size(c) ? <span className="tabular-nums">· {size(c)}</span> : null}
                     </span>
                     {c.target ? <span className="text-text-muted text-xs">{c.target}</span> : null}
                   </li>
@@ -29,7 +32,7 @@ export function WorkoutSteps({ steps }: { steps: WorkoutStep[] | null }) {
           ) : (
             <div className="flex flex-wrap justify-between gap-x-3">
               <span>
-                {s.label} {mins(s.minutes) ? <span className="text-text-secondary tabular-nums">· {mins(s.minutes)}</span> : null}
+                {s.label} {size(s) ? <span className="text-text-secondary tabular-nums">· {size(s)}</span> : null}
               </span>
               {s.target ? <span className="text-text-muted text-xs">{s.target}</span> : null}
             </div>

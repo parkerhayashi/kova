@@ -259,6 +259,34 @@ export function predictRaces(
 
 export type PaceZone = { key: string; label: string; min_per_mile: [number, number]; use: string };
 
+/** Run/walk sessions by name ("5/1 Easy Run", "Run/walk") — not continuous running. */
+export const RUN_WALK_NAME = /\b\d+(?:\.\d+)?\s*[/:]\s*\d+(?:\.\d+)?\b|run\s*\/\s*walk/i;
+
+/** Easy pace sits at 1.22–1.38× 5K pace (the zones below); typical runs count as the quick end. */
+const EASY_TO_5K = 1.22;
+
+/**
+ * 5K time implied by recent easy running: the median pace of continuous runs
+ * that stayed aerobic (under 20% of the time in HR Z4–Z5). Predictions from
+ * "best effort" treat an easy run as all-out, so they lag when every run is
+ * easy; this keeps the zones in step with how you actually run.
+ */
+export function fiveKFromEasyRuns(
+  runs: { distance_km: number | null; time_min: number; name: string | null; hr_zone_min: (number | null)[] | null }[],
+): number | null {
+  const paces = runs
+    .filter((r) => (r.distance_km ?? 0) >= 1.5 && r.time_min > 0 && !!r.name && !RUN_WALK_NAME.test(r.name))
+    .filter((r) => {
+      const z = (r.hr_zone_min ?? []).map((m) => m ?? 0);
+      const total = z.reduce((a, b) => a + b, 0);
+      return total > 0 && ((z[3] ?? 0) + (z[4] ?? 0)) / total < 0.2;
+    })
+    .map((r) => r.time_min / r.distance_km!)
+    .sort((a, b) => a - b);
+  if (paces.length < 2) return null;
+  return Math.round(((paces[Math.floor(paces.length / 2)]! * 5) / EASY_TO_5K) * 10) / 10;
+}
+
 /** Pace zones from a 5K pace (min/mile), Daniels-style ratios. */
 export function paceZonesFrom5k(fiveKMinutes: number): PaceZone[] {
   const p = fiveKMinutes / 3.10686;

@@ -22,7 +22,7 @@ import { RideDetail } from "@/components/cycling/RideDetail";
 import { RunDetail } from "@/components/running/RunDetail";
 import type { TrainingLift } from "@/components/training/TrainingApp";
 import { PlannedWorkout } from "@/components/training/PlanCard";
-import { dimmed, entryText, markStyle, SPORT_COLOR } from "@/components/training/sessions";
+import { dimmed, entryText, estLabel, markStyle, SPORT_COLOR } from "@/components/training/sessions";
 import { entryDone } from "@/lib/run-calendar";
 import type { PlanWorkoutView } from "@/lib/data/plan";
 import { Button } from "@/components/ui/Button";
@@ -212,7 +212,7 @@ export function DayDetail({
                 )}
                 <span className={cn("min-w-0 flex-1 truncate", dimmed(e) && "text-text-muted line-through")}>
                   {entryText(e)}
-                  {e.est_km && !entryDone(e) ? <span className="text-text-muted"> ≈ {formatDistance(e.est_km)}</span> : null}
+                  {estLabel(e) && !entryDone(e) ? <span className="text-text-muted"> {estLabel(e)}</span> : null}
                 </span>
                 <span className="text-text-muted shrink-0 text-xs">
                   {entryDone(e)
