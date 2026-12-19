@@ -1,18 +1,33 @@
 import { cache } from "react";
 import { createServiceClient } from "@/lib/supabase/server";
-import { getGarminActivitiesBetween } from "@/lib/data/garmin";
+import { getGarminActivitiesBetween, getGarminStatus } from "@/lib/data/garmin";
 import { listHevyWorkoutsBetween } from "@/lib/data/hevy";
 import { getInjuries } from "@/lib/data/injuries";
 import { getTimezone } from "@/lib/data/oura";
 import { getPerformance } from "@/lib/data/performance";
-import { RUN_WALK_NAME } from "@/lib/performance";
+import { ranHard, RUN_WALK_NAME } from "@/lib/performance";
 import { deletePlannedRun, getRecentEasyPace, getUpcomingRace, savePlannedRun, type UpcomingRace } from "@/lib/data/running";
 import { injuryName, isLowerBody } from "@/lib/injuries";
-import { proposeChanges, reconcile, reflowWeek, type AdaptWorkout, type Proposal, type WorkoutState } from "@/lib/plan-adapt";
-import { classifyLift, fuelRunType, generatePlan, mondayOf, planCounts, retarget, targets, type Booked, type EngineInput, type LiftKind, type RunWalkItem } from "@/lib/plan-engine";
+import { matchSessions, proposeChanges, reconcile, reflowWeek, type AdaptWorkout, type LoggedSession, type Proposal, type WorkoutState } from "@/lib/plan-adapt";
+import {
+  baselineOf,
+  classifyLift,
+  fuelRunType,
+  generatePlan,
+  mondayOf,
+  planCounts,
+  planPace,
+  reanchor,
+  retarget,
+  targets,
+  type Booked,
+  type EngineInput,
+  type RunLog,
+} from "@/lib/plan-engine";
+import { adjustOps, project, type VolumeInput } from "@/lib/plan-volume";
 import { qualifiesForFueling, raceTitle } from "@/lib/run-fuel";
 import { addDays, daysBetween, formatIsoDateLabel, normalizeIsoDate, todayInTimezone } from "@/lib/utils";
-import type { ActualRun, PlanOp, PlanSettings, PlanSuggestion, PlanWorkout, TrainingPlan } from "@/types";
+import type { ActualRun, PlanBaseline, PlanOp, PlanSettings, PlanSuggestion, PlanWorkout, TrainingPlan } from "@/types";
 
 const day = (v: string) => normalizeIsoDate(v) ?? v;
 /** Average race pace guess (min/mi) when there are no predictions yet. */
@@ -32,6 +47,8 @@ export type ActivePlan = {
   workouts: PlanWorkoutView[];
   /** Logged runs / lifts / rides (from a week before the plan) — spacing context. */
   logged: Booked[];
+  /** Every run from 4 weeks before the plan on: what the weekly miles adapt to. */
+  runLog: RunLog[];
   suggestions: PlanSuggestion[];
   /** Changes Kova made on its own in the last week, newest first. */
   adjustments: PlanSuggestion[];
@@ -60,76 +77,51 @@ async function loadPlan(): Promise<{ plan: TrainingPlan; workouts: PlanWorkout[]
   return { plan, workouts: ((rows as PlanWorkout[]) ?? []).map((w) => ({ ...w, date: day(w.date) })) };
 }
 
-/**
- * Match logged activities to planned workouts: same day first, then a run
- * done a day early / late counts for an unmatched planned run.
- */
 type Matched = {
   workouts: PlanWorkoutView[];
-  /** Everything logged from a week before the plan on — re-planning spaces around it. */
+  /** Everything logged from 4 weeks before the plan on — re-planning spaces around it. */
   logged: Booked[];
+  runLog: RunLog[];
 };
 
 /**
- * Plans are weekly targets, so matching is by week: whatever was logged in a
- * week checks off that week's sessions — runs in order (a run long enough
- * counts as the long run), lifts by Push / Pull / Legs from the Hevy title,
- * rides in order. Unfinished sessions only count as missed once their week
- * is over.
+ * Plans are weekly targets, so matching is by week (lib/plan-adapt.ts
+ * matchSessions). Unfinished sessions only count as missed once their week is
+ * over.
  */
 async function matchWorkouts(workouts: PlanWorkout[], today: string, planStart: string): Promise<Matched> {
-  if (workouts.length === 0) return { workouts: [], logged: [] };
-  // Only what was logged once the plan started counts toward it, but the week
-  // before still shapes spacing (a run yesterday matters on the first day).
-  const start = addDays(planStart, -7);
+  if (workouts.length === 0) return { workouts: [], logged: [], runLog: [] };
+  // Only what was logged once the plan started checks sessions off, but the
+  // weeks before still shape spacing and how far the next runs should go.
+  const start = addDays(planStart, -28);
   const end = today;
   const db = createServiceClient();
   const [runRes, garmin, lifts] = await Promise.all([
-    db.from("actual_runs").select("id, date, actual_duration_min, actual_distance_km").gte("date", start).lte("date", end),
+    db.from("actual_runs").select("id, date, actual_duration_min, actual_distance_km, run_type, metrics").gte("date", start).lte("date", end),
     getGarminActivitiesBetween(start, end),
     listHevyWorkoutsBetween(start, end),
   ]);
-  type Done = { id: string; date: string; minutes: number; title: string; sport: "run" | "ride" | "lift"; kind: LiftKind | null };
-  const pool: Done[] = [
-    ...(((runRes.data as Pick<ActualRun, "id" | "date" | "actual_duration_min" | "actual_distance_km">[]) ?? []).map((r) => ({
+  const pace = planPace(workouts);
+  const pool: LoggedSession[] = [
+    ...((runRes.data as Pick<ActualRun, "id" | "date" | "actual_duration_min" | "actual_distance_km" | "run_type" | "metrics">[]) ?? []).map((r) => ({
       id: r.id,
       date: day(r.date),
       minutes: r.actual_duration_min,
       title: r.actual_distance_km ? `Run · ${(r.actual_distance_km / 1.609344).toFixed(1)} mi` : `Run · ${Math.round(r.actual_duration_min)} min`,
       sport: "run" as const,
       kind: null,
-    }))),
+      km: r.actual_distance_km ?? r.actual_duration_min / pace,
+      hard: ranHard(r.run_type, r.metrics),
+    })),
     ...garmin
       .filter((a) => a.sport === "cycling")
-      .map((a) => ({ id: a.id, date: a.date, minutes: a.duration_min, title: `Ride · ${Math.round(a.duration_min)} min`, sport: "ride" as const, kind: null })),
+      .map((a) => ({ id: a.id, date: a.date, minutes: a.duration_min, title: `Ride · ${Math.round(a.duration_min)} min`, sport: "ride" as const, kind: null, km: null, hard: null })),
     ...lifts
       .filter((w) => w.date)
-      .map((w) => ({ id: w.id, date: w.date!, minutes: (w.duration ?? 0) / 60, title: w.title ?? "Lift", sport: "lift" as const, kind: classifyLift(w.title) })),
+      .map((w) => ({ id: w.id, date: w.date!, minutes: (w.duration ?? 0) / 60, title: w.title ?? "Lift", sport: "lift" as const, kind: classifyLift(w.title), km: null, hard: null })),
   ].sort((a, b) => a.date.localeCompare(b.date));
 
-  const matched = new Map<string, Done>();
-  const live = workouts.filter((w) => w.status !== "skipped");
-  const byDate = (a: PlanWorkout, b: PlanWorkout) => a.date.localeCompare(b.date);
-  for (const done of pool.filter((d) => d.date >= planStart)) {
-    const week = mondayOf(done.date);
-    const open = live
-      .filter((w) => !matched.has(w.id) && w.sport === done.sport && mondayOf(w.date) === week)
-      .sort(byDate);
-    let hit: PlanWorkout | undefined;
-    if (done.sport === "run") {
-      const race = open.find((w) => w.kind === "race" && w.date === done.date);
-      const runs = open.filter((w) => w.kind !== "race");
-      const long = runs.find((w) => w.kind.startsWith("long"));
-      hit =
-        race ??
-        (long && long !== runs[0] && done.minutes >= (long.duration_min ?? Infinity) * 0.8 ? long : runs[0]);
-    } else if (done.sport === "lift") {
-      hit = open.find((w) => w.kind === done.kind) ?? open.find((w) => w.kind === "full") ?? open[0];
-    } else {
-      hit = open[0];
-    }
-    if (hit) matched.set(hit.id, done);
-  }
+  const matched = matchSessions(workouts, pool.filter((d) => d.date >= planStart), today);
   const thisWeek = mondayOf(today);
   const views = workouts.map((w): PlanWorkoutView => {
     const hit = matched.get(w.id) ?? null;
@@ -142,6 +134,8 @@ async function matchWorkouts(workouts: PlanWorkout[], today: string, planStart: 
       actual_min: hit?.minutes ?? null,
       actual_date: hit?.date ?? null,
       actual_kind: hit?.kind ?? null,
+      actual_km: hit?.km ?? null,
+      actual_hard: hit?.hard ?? null,
       actual: hit ? { title: hit.title, minutes: Math.round(hit.minutes), source: hit.sport } : null,
       est_km: null,
       est_min: null,
@@ -152,11 +146,12 @@ async function matchWorkouts(workouts: PlanWorkout[], today: string, planStart: 
     sport: d.sport,
     kind: d.sport === "run" ? (d.minutes >= 60 ? "long" : "easy") : d.sport === "lift" ? (d.kind ?? "full") : "endurance",
   }));
-  return { workouts: views, logged };
+  const runLog = pool.flatMap((d) => (d.sport === "run" && d.km ? [{ date: d.date, km: d.km, hard: d.hard }] : []));
+  return { workouts: views, logged, runLog };
 }
 
 /** Runs whose minutes get a distance estimate (quality runs are paced differently). */
-const ESTIMATED_KINDS = new Set(["easy", "long", "run_walk", "long_run_walk"]);
+const ESTIMATED_KINDS = new Set(["easy", "long"]);
 
 /**
  * Easy pace (min/km) for distance estimates: the median of the last 4 weeks'
@@ -202,7 +197,7 @@ async function buildActivePlan(): Promise<ActivePlan | null> {
         : null,
     est_min: w.sport === "run" && ESTIMATED_KINDS.has(w.kind) && w.distance_km && pace > 0 ? Math.round(w.distance_km * pace) : null,
   }));
-  const { logged } = matched;
+  const { logged, runLog } = matched;
   const rows = (sugg.data as PlanSuggestion[]) ?? [];
   const weekAgo = new Date(Date.now() - 7 * 86_400_000).toISOString();
   const current = workouts.find((w) => w.date >= today) ?? workouts.at(-1);
@@ -210,6 +205,7 @@ async function buildActivePlan(): Promise<ActivePlan | null> {
     plan: loaded.plan,
     workouts,
     logged,
+    runLog,
     suggestions: rows.filter((r) => r.status === "pending" && r.source !== "auto"),
     adjustments: rows.filter((r) => r.source === "auto" && r.created_at >= weekAgo).reverse(),
     review: (review.data as { week_start: string; summary: string } | null) ?? null,
@@ -226,21 +222,87 @@ async function buildActivePlan(): Promise<ActivePlan | null> {
 export const getActivePlan = cache(buildActivePlan);
 
 /**
- * Adapt the plan to what was actually done (missed / off-plan sessions, lift
- * rotation) and apply it — no confirmation. Each change is logged as an
- * "auto" adjustment the plan card shows. Call before getActivePlan() in a
- * request so the page renders the adjusted plan.
+ * Weeks before this Monday are over *and* synced, so they can be judged. On a
+ * Monday morning the weekend's run may not have arrived from Garmin yet; give
+ * it until the next sync (or Tuesday night) before calling a week short.
  */
-export async function reconcilePlan(opts: { dryRun?: boolean } = {}): Promise<number | Proposal[]> {
+async function settledBefore(today: string): Promise<string> {
+  const week = mondayOf(today);
+  if (today >= addDays(week, 2)) return week;
+  const [{ last_synced_at }, timeZone] = await Promise.all([getGarminStatus(), getTimezone()]);
+  const synced = last_synced_at ? new Intl.DateTimeFormat("en-CA", { timeZone }).format(new Date(last_synced_at)) : null;
+  return synced && synced >= week ? week : addDays(week, -7);
+}
+
+/** Everything the weekly miles are worked out from. */
+async function volumeInput(active: ActivePlan, today: string): Promise<VolumeInput | null> {
+  const baseline = active.plan.settings.baseline ?? baselineOf(active.workouts, active.plan.start_date, active.race?.distance_km ?? 0);
+  if (!baseline || !active.race) return null;
   const db = createServiceClient();
-  const [perf, injuries] = await Promise.all([getPerformance(90), getInjuries(false)]);
-  const easyTarget = targets({ paceZones: perf.paceZones, hrFloors: perf.hrZones?.floors ?? null }).easy;
-  const lowerPain = Math.max(0, ...injuries.filter((v) => isLowerBody(v.injury.body_part)).map((v) => v.severity)) || null;
+  const [perf, injuries, settled, accepted] = await Promise.all([
+    getPerformance(90),
+    getInjuries(false),
+    settledBefore(today),
+    db.from("plan_suggestions").select("ops").eq("plan_id", active.plan.id).eq("status", "accepted").in("source", ["rules", "ai"]),
+  ]);
+  // Sessions an accepted suggestion changed (cross-training, an easier run) stay that way.
+  const locked = new Set(
+    ((accepted.data as { ops: PlanOp[] }[]) ?? []).flatMap((s) => s.ops.flatMap((o) => (o.op === "update" || o.op === "skip" ? [o.id] : []))),
+  );
+  return {
+    today,
+    workouts: active.workouts,
+    settings: active.plan.settings,
+    baseline,
+    planStart: active.plan.start_date,
+    raceDate: active.race.date,
+    log: active.runLog,
+    settledBefore: settled,
+    locked,
+    lowerPain: Math.max(0, ...injuries.filter((v) => isLowerBody(v.injury.body_part)).map((v) => v.severity)) || null,
+    paceZones: perf.paceZones,
+    hrFloors: perf.hrZones?.floors ?? null,
+  };
+}
+
+async function saveSettings(planId: string, settings: PlanSettings): Promise<void> {
+  const { error } = await createServiceClient()
+    .from("training_plans")
+    .update({ settings, updated_at: new Date().toISOString() })
+    .eq("id", planId);
+  if (error) throw new Error(error.message);
+}
+
+/** Put a change Kova made itself on the plan card. */
+async function logAdjustment(planId: string, p: Pick<Proposal, "key" | "title" | "reason" | "ops">, overwrite: boolean): Promise<void> {
+  const now = new Date().toISOString();
+  await createServiceClient()
+    .from("plan_suggestions")
+    .upsert(
+      { plan_id: planId, source: "auto", status: "accepted", resolved_at: now, created_at: now, key: p.key, title: p.title, reason: p.reason, ops: p.ops },
+      { onConflict: "plan_id,key", ignoreDuplicates: !overwrite },
+    );
+}
+
+/**
+ * Adapt the plan to what was actually done and apply it — no confirmation.
+ * Each change that matters is logged as an "auto" adjustment the plan card
+ * shows. Call before getActivePlan() in a request so the page renders the
+ * adjusted plan.
+ */
+export async function reconcilePlan(opts: { dryRun?: boolean; quiet?: boolean } = {}): Promise<number | Proposal[]> {
+  const db = createServiceClient();
+  const perf = await getPerformance(90);
   const today = todayInTimezone(await getTimezone());
   let applied = 0;
   for (let pass = 0; pass < 6; pass++) {
     const built = await buildActivePlan();
     if (!built || !built.race) return applied;
+    const volume = await volumeInput(built, today);
+    // Plans from before baselines were stored: keep the one just worked out, before any miles change.
+    if (volume && !built.plan.settings.baseline && !opts.dryRun) {
+      await saveSettings(built.plan.id, { ...built.plan.settings, baseline: volume.baseline });
+    }
     const { data: keys } = await db.from("plan_suggestions").select("key").eq("plan_id", built.plan.id).eq("source", "auto");
     const proposals = reconcile({
       today,
@@ -248,9 +310,9 @@ export async function reconcilePlan(opts: { dryRun?: boolean } = {}): Promise<nu
       settings: built.plan.settings,
       raceDate: built.race.date,
       planStart: built.plan.start_date,
-      easyTarget,
+      volume,
       recovery: perf.recovery.score,
-      lowerPain,
+      lowerPain: volume?.lowerPain ?? null,
       logged: built.logged,
       appliedKeys: new Set(((keys as { key: string }[]) ?? []).map((k) => k.key)),
     });
@@ -258,14 +320,7 @@ export async function reconcilePlan(opts: { dryRun?: boolean } = {}): Promise<nu
     if (proposals.length === 0) return applied;
     for (const p of proposals) {
       await applyOps(built.plan.id, p.ops, { syncFuel: false });
-      if (!p.silent) {
-        const { silent: _s, ...row } = p;
-        void _s;
-        await db.from("plan_suggestions").upsert(
-          { plan_id: built.plan.id, source: "auto", status: "accepted", resolved_at: new Date().toISOString(), ...row },
-          { onConflict: "plan_id,key", ignoreDuplicates: true },
-        );
-      }
+      if (!p.silent && !opts.quiet) await logAdjustment(built.plan.id, p, !!p.overwrite);
       applied++;
     }
     await syncDesignations(built.plan.id);
@@ -277,25 +332,27 @@ export async function reconcilePlan(opts: { dryRun?: boolean } = {}): Promise<nu
 // Creating a plan
 // ---------------------------------------------------------------------------
 
-export type CreatePlanInput = { settings: PlanSettings; include_run_walk: boolean };
+export type CreatePlanInput = { settings: PlanSettings };
 
-/** Run names like "5/1 Easy Run" are run/walks; a plain "Running" is continuous. */
-
-/**
- * Everything a new plan is built from — read-only, so it can be previewed.
- * Without the run/walk block, long runs start from the longest recent
- * continuous run. Sessions already logged this week count toward week 1.
- */
-async function planInputs(input: CreatePlanInput) {
-  const c = planCounts(input.settings);
-  const settings: PlanSettings = {
+/** Weekly targets in range, without the legacy weekday fields. */
+function cleanSettings(s: PlanSettings): PlanSettings {
+  const c = planCounts(s);
+  return {
     runs_per_week: c.runs,
     lifts_per_week: c.lifts,
     rides_per_week: c.rides,
     legs_per_week: c.legs,
     long_run_weekend_min: c.weekendLongMin,
-    goal_time_min: input.settings.goal_time_min,
+    goal_time_min: s.goal_time_min,
   };
+}
+
+/**
+ * Everything a new plan is built from — read-only, so it can be previewed.
+ * Long runs start from the longest recent continuous run. Sessions already logged this week count toward week 1.
+ */
+async function planInputs(input: CreatePlanInput) {
+  const settings = cleanSettings(input.settings);
   const today = todayInTimezone(await getTimezone());
   const race = await getUpcomingRace(today);
   if (!race || race.distance_km == null) throw new Error("Add your goal race on the Training calendar first");
@@ -303,10 +360,7 @@ async function planInputs(input: CreatePlanInput) {
   const weekStartDay = mondayOf(start);
 
   const db = createServiceClient();
-  const [queueRes, perf, recentRes, lifts, rides, easyPace] = await Promise.all([
-    input.include_run_walk
-      ? db.from("training_plan_runs").select("run_type, distance_km, duration_min, notes").is("actual_run_id", null).order("position")
-      : Promise.resolve({ data: [] }),
+  const [perf, recentRes, lifts, rides, easyPace] = await Promise.all([
     getPerformance(90),
     db.from("actual_runs").select("date, actual_duration_min, actual_distance_km, metrics").gte("date", addDays(today, -21)).lte("date", today),
     weekStartDay <= today ? listHevyWorkoutsBetween(weekStartDay, today) : Promise.resolve([]),
@@ -318,7 +372,6 @@ async function planInputs(input: CreatePlanInput) {
     date: day(r.date),
   }));
   const continuous = recent.filter((r) => !RUN_WALK_NAME.test(r.metrics?.activity_name ?? ""));
-  const runWalk = (queueRes.data as RunWalkItem[]) ?? [];
   const predicted = perf.predictions.predictions.find((p) => p.key === "race")?.minutes;
   const estimate = settings.goal_time_min ?? predicted ?? (race.distance_km / 1.609344) * FALLBACK_RACE_MIN_PER_MILE;
 
@@ -331,10 +384,9 @@ async function planInputs(input: CreatePlanInput) {
       estimate_min: estimate,
     },
     settings,
-    runWalk,
     paceZones: perf.paceZones,
     hrFloors: perf.hrZones?.floors ?? null,
-    startLongKm: runWalk.length ? null : Math.max(0, ...continuous.map((r) => r.actual_distance_km ?? 0)) || null,
+    startLongKm: Math.max(0, ...continuous.map((r) => r.actual_distance_km ?? 0)) || null,
     easyPace,
     doneFirstWeek: {
       runs: recent.filter((r) => r.date >= weekStartDay).length,
@@ -366,7 +418,7 @@ export async function createPlan(input: CreatePlanInput): Promise<TrainingPlan> 
 
   const { data: plan, error } = await db
     .from("training_plans")
-    .insert({ goal_race_id: race.id, start_date: addDays(today, 1), end_date: race.date, settings: s })
+    .insert({ goal_race_id: race.id, start_date: addDays(today, 1), end_date: race.date, settings: { ...s, baseline: preview.baseline } })
     .select("*")
     .single();
   if (error) throw new Error(error.message);
@@ -377,6 +429,66 @@ export async function createPlan(input: CreatePlanInput): Promise<TrainingPlan> 
   }
   await syncDesignations((plan as TrainingPlan).id);
   return plan as TrainingPlan;
+}
+
+/**
+ * Change the weekly targets without starting over: what's done stays done, the
+ * build carries on from where it is, and only the sessions from this week on
+ * are added, dropped or moved to fit.
+ */
+export async function adjustPlan(input: PlanSettings): Promise<void> {
+  const active = await buildActivePlan();
+  if (!active?.race) throw new Error("No active plan");
+  const today = todayInTimezone(await getTimezone());
+  const volume = await volumeInput(active, today);
+  if (!volume) throw new Error("This plan is too old to adjust. Start a new one instead");
+  const plan = active.plan;
+  const week = mondayOf(today < plan.start_date ? plan.start_date : today);
+  // The build as it stands at the start of this week, under the targets that applied until now.
+  const projected = project(volume);
+  const state = projected.startOf.get(week) ?? volume.baseline;
+  // A different number of runs shares the same miles out again: the build carries on from last week's long run.
+  const runsChanged = planCounts(plan.settings).runs !== planCounts(input).runs;
+  const baseline: PlanBaseline = runsChanged ? reanchor(state, mondayOf(plan.start_date), projected.targets) : state;
+  const next: PlanSettings = { ...cleanSettings(input), baseline };
+  const ops = adjustOps({ ...volume, baseline, next, logged: active.logged });
+
+  const before = planCounts(plan.settings);
+  const after = planCounts(next);
+  // Goal time only shows on race day.
+  const raceRow = active.workouts.find((w) => w.kind === "race");
+  if (raceRow && next.goal_time_min && next.goal_time_min !== plan.settings.goal_time_min) {
+    ops.push({ op: "update", id: raceRow.id, changes: { duration_min: Math.round(next.goal_time_min) } });
+  }
+  // Sessions first: if this fails part-way, saving again picks up the rest.
+  await applyOps(plan.id, ops);
+  await saveSettings(plan.id, next);
+
+  const changes = (
+    [
+      ["runs", before.runs, after.runs],
+      ["lifts", before.lifts, after.lifts],
+      ["rides", before.rides, after.rides],
+      ["leg days", before.legs, after.legs],
+    ] as const
+  ).filter(([, a, b]) => a !== b);
+  const db = createServiceClient();
+  if (changes.length) {
+    await logAdjustment(
+      plan.id,
+      {
+        key: `adjust:${Date.now()}`,
+        title: "Adjusted to your new targets",
+        reason: `${changes.map(([label, a, b]) => `${label} a week ${a} → ${b}`).join(", ")}. The build carries on from where it was.`,
+        ops: [],
+      },
+      true,
+    );
+    // Suggestions about the old targets no longer apply.
+    await db.from("plan_suggestions").delete().eq("plan_id", plan.id).eq("status", "pending").like("key", "target:%");
+  }
+  // Fit the miles and days to the new targets (already explained by the line above).
+  await reconcilePlan({ quiet: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -436,13 +548,25 @@ async function planIdOf(workoutId: string): Promise<string> {
 async function applyOps(planId: string, ops: PlanOp[], opts: { syncFuel?: boolean } = {}): Promise<void> {
   const db = createServiceClient();
   const now = new Date().toISOString();
+  // Each update is its own session, so they can go together.
+  const updates = ops.filter((o) => o.op === "update");
+  for (let i = 0; i < updates.length; i += 10) {
+    await Promise.all(
+      updates.slice(i, i + 10).map(async (op) => {
+        const changes = { ...op.changes, ...(op.changes.date ? { date: normalizeIsoDate(op.changes.date) } : {}) };
+        const { error } = await db.from("plan_workouts").update({ ...changes, updated_at: now }).eq("id", op.id).eq("plan_id", planId);
+        if (error) throw new Error(error.message);
+      }),
+    );
+  }
   for (const op of ops) {
-    if (op.op === "update") {
-      const changes = { ...op.changes, ...(op.changes.date ? { date: normalizeIsoDate(op.changes.date) } : {}) };
-      const { error } = await db.from("plan_workouts").update({ ...changes, updated_at: now }).eq("id", op.id).eq("plan_id", planId);
-      if (error) throw new Error(error.message);
-    } else if (op.op === "skip") {
+    if (op.op === "skip") {
       await db.from("plan_workouts").update({ status: "skipped", updated_at: now }).eq("id", op.id).eq("plan_id", planId);
+    } else if (op.op === "remove") {
+      const { data, error } = await db.from("plan_workouts").delete().eq("id", op.id).eq("plan_id", planId).select("planned_run_id").maybeSingle();
+      if (error) throw new Error(error.message);
+      const fuel = (data as { planned_run_id: string | null } | null)?.planned_run_id;
+      if (fuel) await deletePlannedRun(fuel);
     } else if (op.op === "insert") {
       const { error } = await db.from("plan_workouts").insert({ ...op.workout, plan_id: planId });
       if (error) throw new Error(error.message);
@@ -524,7 +648,16 @@ export async function resolveSuggestion(id: string, accept: boolean): Promise<vo
   const { data } = await db.from("plan_suggestions").select("*").eq("id", id).maybeSingle();
   const s = data as PlanSuggestion | null;
   if (!s || s.status !== "pending") throw new Error("Suggestion not found");
-  if (accept) await applyOps(s.plan_id, s.ops);
+  if (accept) {
+    await applyOps(s.plan_id, s.ops);
+    const active = await buildActivePlan();
+    for (const o of s.ops) {
+      if (o.op !== "targets" || !active) continue;
+      const { op: _op, ...counts } = o;
+      void _op;
+      await adjustPlan({ ...active.plan.settings, ...counts });
+    }
+  }
   await db
     .from("plan_suggestions")
     .update({ status: accept ? "accepted" : "dismissed", resolved_at: new Date().toISOString() })
@@ -571,6 +704,16 @@ export async function refreshRuleSuggestions(): Promise<number> {
       };
     }),
     easyTarget: targets({ paceZones: perf.paceZones, hrFloors: perf.hrZones?.floors ?? null }).easy,
+    weekly: active.race
+      ? {
+          settings: active.plan.settings,
+          since: active.plan.settings.baseline?.week ?? mondayOf(active.plan.start_date),
+          settledBefore: await settledBefore(perf.today),
+          raceDate: active.race.date,
+          planStart: active.plan.start_date,
+          logged: active.logged,
+        }
+      : undefined,
   });
   return saveSuggestions(active.plan.id, "rules", proposals);
 }
@@ -585,16 +728,6 @@ export async function getPendingSuggestions(planId: string): Promise<PlanSuggest
     .eq("status", "pending")
     .order("created_at");
   return (data as PlanSuggestion[]) ?? [];
-}
-
-/** Run/walk sessions still waiting in the old queue (offered as the plan's first block). */
-export async function countRunWalkQueue(): Promise<number> {
-  const db = createServiceClient();
-  const { count } = await db
-    .from("training_plan_runs")
-    .select("id", { count: "exact", head: true })
-    .is("actual_run_id", null);
-  return count ?? 0;
 }
 
 /** Next planned run on or after today (Running page, Home). */

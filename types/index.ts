@@ -88,7 +88,7 @@ export type InjurySide = "left" | "right" | "both" | "none";
 export type InjuryStatus = "active" | "improving" | "resolved";
 
 export type PlanSport = "run" | "lift" | "ride";
-export type PlanPhase = "run_walk" | "base" | "build" | "peak" | "taper" | "race";
+export type PlanPhase = "base" | "build" | "peak" | "taper" | "race";
 
 /** One step of a structured workout ("6 min run / 1 min walk ×5"). */
 export interface WorkoutStep {
@@ -103,6 +103,31 @@ export interface WorkoutStep {
   target?: string | null;
 }
 
+/**
+ * Where a plan's weekly miles are projected from (lib/plan-engine.ts
+ * projectWeeks). Set when the plan is built and again when it's adjusted.
+ */
+export interface PlanBaseline {
+  /** Monday of the first week projected from here. */
+  week: string;
+  /** Easy pace the miles were planned at (min/km). */
+  pace: number;
+  peak_long_km: number;
+  /** The long / easy run the build ramps up from, and its week (0 = the plan's first). */
+  anchor: { week: number; long_km: number; easy_km: number; /** Re-set by a logged week or a change in runs. */ moved?: boolean };
+  /** Last full week and its long run — what the next week may grow from. */
+  prev_week_km: number | null;
+  prev_long_km: number | null;
+  /** The most you've handled so far; getting back to it can go quicker than new miles. */
+  best_week_km: number;
+  best_long_km: number;
+  /** Short weeks in a row, and the last week that was mostly rest (its index). */
+  short_weeks: number;
+  rest_week: number | null;
+  /** Longest each week's long run may get (by Monday), after a short week or a change in runs. */
+  long_ceiling: Record<string, number> | null;
+}
+
 export interface PlanSettings {
   /** Weekly targets — sessions go on whatever days are free, not fixed weekdays. */
   runs_per_week?: number;
@@ -113,6 +138,7 @@ export interface PlanSettings {
   /** Long runs at least this long prefer Sat/Sun (null = any day). */
   long_run_weekend_min?: number | null;
   goal_time_min: number | null;
+  baseline?: PlanBaseline;
   /** Legacy weekday plans (0 = Monday … 6 = Sunday); counts fall back to these. */
   run_days?: number[];
   long_run_day?: number;
@@ -156,6 +182,9 @@ export interface PlanWorkout {
 export type PlanOp =
   | { op: "update"; id: string; changes: Partial<Pick<PlanWorkout, "date" | "week_index" | "phase" | "kind" | "title" | "duration_min" | "distance_km" | "steps" | "notes" | "sport" | "pinned">> }
   | { op: "skip"; id: string }
+  | { op: "remove"; id: string }
+  /** New weekly targets — the plan adjusts around them. */
+  | { op: "targets"; runs_per_week?: number; lifts_per_week?: number; rides_per_week?: number }
   | { op: "insert"; workout: Omit<PlanWorkout, "id" | "plan_id" | "created_at" | "updated_at" | "planned_run_id" | "status"> }
   | { op: "shift"; from_date: string; days: number; sport?: PlanSport };
 

@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { Bike, Check, Dumbbell, Footprints, Pin, Sparkles, X } from "lucide-react";
 import {
+  adjustPlanAction,
   createPlanAction,
   moveWorkoutAction,
   resolveSuggestionAction,
@@ -21,7 +22,6 @@ import { addDays, cn, formatIsoDateLabel } from "@/lib/utils";
 import type { PlanSettings, PlanSport } from "@/types";
 
 const PHASE_LABEL: Record<string, string> = {
-  run_walk: "Run/walk build",
   base: "Base",
   build: "Build",
   peak: "Peak",
@@ -77,17 +77,15 @@ function CountSelect({ label, value, onChange, min, max, hint }: { label: string
   );
 }
 
-/** Build (or rebuild) the plan toward the goal race. */
+/** Build the plan toward the goal race, or (given `initial`) adjust the one that's running. */
 export function PlanSetup({
   raceName,
   raceDate,
-  queueCount,
   initial,
   onCancel,
 }: {
   raceName: string | null;
   raceDate: string | null;
-  queueCount: number;
   initial?: PlanSettings;
   onCancel?: () => void;
 }) {
@@ -101,11 +99,20 @@ export function PlanSetup({
   const [goal, setGoal] = useState(
     initial?.goal_time_min ? `${Math.floor(initial.goal_time_min / 60)}:${String(Math.round(initial.goal_time_min % 60)).padStart(2, "0")}` : "",
   );
-  const [includeRw, setIncludeRw] = useState(queueCount > 0);
+  const [confirmRestart, setConfirmRestart] = useState(false);
   const goalMin = (() => {
     const m = goal.trim().match(/^(\d+):(\d{1,2})$/);
     return m ? Number(m[1]) * 60 + Number(m[2]) : null;
   })();
+
+  const settings: PlanSettings = {
+    runs_per_week: runs,
+    lifts_per_week: lifts,
+    rides_per_week: rides,
+    legs_per_week: legs,
+    long_run_weekend_min: weekendLong ? 60 : null,
+    goal_time_min: goalMin,
+  };
 
   if (!raceName || !raceDate) {
     return (
@@ -119,14 +126,15 @@ export function PlanSetup({
   return (
     <Card className="space-y-4">
       <div>
-        <span className="metric-label">Build your plan</span>
+        <span className="metric-label">{initial ? "Adjust your plan" : "Build your plan"}</span>
         <p className="text-text-secondary mt-1 text-sm">
           Toward <span className="text-text-primary font-semibold">{raceName}</span> on {formatIsoDateLabel(raceDate)}.
         </p>
       </div>
       <p className="text-text-secondary text-sm">
-        Set weekly targets — no fixed days. Kova pencils sessions into the days left, re-plans the rest of the week whenever
-        you log something, and pairs a run with a lift on busy weeks.
+        {initial
+          ? "Change your weekly targets and the rest of the plan fits around them. What you've done, the days you moved and where your mileage is up to all stay."
+          : "Set weekly targets — no fixed days. Kova pencils sessions into the days left, re-works the week and the miles ahead whenever you log something, and pairs a run with a lift on busy weeks."}
       </p>
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <CountSelect label="Runs / week" value={runs} onChange={setRuns} min={1} max={7} />
@@ -144,38 +152,14 @@ export function PlanSetup({
       <Field label="Goal time (optional, h:mm)" className="max-w-[12rem]">
         <Input value={goal} onChange={(e) => setGoal(e.target.value)} placeholder="e.g. 2:45" />
       </Field>
-      {queueCount > 0 ? (
-        <label className="text-text-secondary flex items-start gap-2 text-sm">
-          <input type="checkbox" className="accent-white mt-1" checked={includeRw} onChange={(e) => setIncludeRw(e.target.checked)} />
-          <span>
-            Start with my run/walk progression ({queueCount} sessions left, in order). Levels only move up when the last
-            one went pain-free.
-          </span>
-        </label>
-      ) : null}
       <div className="flex flex-wrap gap-2">
         <Button
           type="button"
           variant="primary"
           disabled={pending}
-          onClick={() =>
-            run(() =>
-              createPlanAction({
-                settings: {
-                  runs_per_week: runs,
-                  lifts_per_week: lifts,
-                  rides_per_week: rides,
-                  legs_per_week: legs,
-                  long_run_weekend_min: weekendLong ? 60 : null,
-                  goal_time_min: goalMin,
-                },
-                include_run_walk: includeRw,
-              }),
-              onCancel,
-            )
-          }
+          onClick={() => run(() => (initial ? adjustPlanAction(settings) : createPlanAction({ settings })), onCancel)}
         >
-          {pending ? "Building…" : initial ? "Rebuild plan" : "Build plan"}
+          {pending ? (initial ? "Saving…" : "Building…") : initial ? "Save changes" : "Build plan"}
         </Button>
         {onCancel ? (
           <Button type="button" variant="ghost" onClick={onCancel} disabled={pending}>
@@ -183,7 +167,33 @@ export function PlanSetup({
           </Button>
         ) : null}
       </div>
-      {initial ? <p className="text-text-muted text-xs">Rebuilding replaces upcoming workouts; what you&apos;ve done stays matched.</p> : null}
+      {initial ? (
+        <div className="border-border space-y-2 border-t pt-3">
+          {confirmRestart ? (
+            <>
+              <p className="text-text-secondary text-sm">
+                Start over from today? Every upcoming session is replaced and the build restarts from your longest recent run.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" variant="solid" disabled={pending} onClick={() => run(() => createPlanAction({ settings }), onCancel)}>
+                  Start over
+                </Button>
+                <Button type="button" variant="ghost" disabled={pending} onClick={() => setConfirmRestart(false)}>
+                  Keep my plan
+                </Button>
+              </div>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="text-text-muted hover:text-text-secondary text-xs underline underline-offset-2"
+              onClick={() => setConfirmRestart(true)}
+            >
+              Start a new plan instead
+            </button>
+          )}
+        </div>
+      ) : null}
       {error ? <p className="text-text-secondary text-sm">{error}</p> : null}
     </Card>
   );
@@ -292,14 +302,12 @@ const dayIndex = (iso: string) => (new Date(`${iso}T12:00:00Z`).getUTCDay() + 6)
 export function PlanCard({
   data,
   today,
-  queueCount,
 }: {
   data: ActivePlan;
   today: string;
-  queueCount: number;
 }) {
   const { pending, error, run } = useAction();
-  const [rebuilding, setRebuilding] = useState(false);
+  const [adjusting, setAdjusting] = useState(false);
   const [open, setOpen] = useState(data.suggestions.length > 0);
   const monday = (() => {
     const d = new Date(`${today}T12:00:00Z`);
@@ -312,14 +320,13 @@ export function PlanCard({
   const done = week.filter((w) => w.state === "done").sort((a, b) => a.date.localeCompare(b.date) || a.sport.localeCompare(b.sport));
   const left = week.filter((w) => w.state === "today" || w.state === "upcoming").sort((a, b) => a.date.localeCompare(b.date));
 
-  if (rebuilding) {
+  if (adjusting) {
     return (
       <PlanSetup
         raceName={data.race ? data.race.name ?? "your race" : null}
         raceDate={data.race?.date ?? null}
-        queueCount={queueCount}
         initial={data.plan.settings}
-        onCancel={() => setRebuilding(false)}
+        onCancel={() => setAdjusting(false)}
       />
     );
   }
@@ -364,8 +371,8 @@ export function PlanCard({
           <Button type="button" variant="ghost" className="py-1.5" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
             {open ? "Hide" : "Details"}
           </Button>
-          <Button type="button" variant="ghost" className="py-1.5" onClick={() => setRebuilding(true)}>
-            Rebuild
+          <Button type="button" variant="ghost" className="py-1.5" onClick={() => setAdjusting(true)}>
+            Adjust
           </Button>
         </div>
       </div>
@@ -427,7 +434,7 @@ export function PlanCard({
             </ul>
             {left.length > 0 ? (
               <p className="text-text-muted text-xs">
-                Days with a ? are pencilled in. Do things in any order: whatever you log checks them off and the rest re-plans. Move a
+                Days with a ? are pencilled in. Do things in any order: whatever you log checks them off, and the miles ahead follow what you ran. Move a
                 session from its day to pin it there.
               </p>
             ) : null}

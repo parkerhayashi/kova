@@ -265,6 +265,22 @@ export const RUN_WALK_NAME = /\b\d+(?:\.\d+)?\s*[/:]\s*\d+(?:\.\d+)?\b|run\s*\/\
 /** Easy pace sits at 1.22–1.38× 5K pace (the zones below); typical runs count as the quick end. */
 const EASY_TO_5K = 1.22;
 
+const HARD_LABEL = /TEMPO|THRESHOLD|VO2|ANAEROBIC|SPEED/i;
+
+/**
+ * Was this run a hard one? By how it was logged, Garmin's training effect, or
+ * a fifth of the time in HR Z4–Z5. Null when there's nothing to tell from.
+ */
+export function ranHard(
+  runType: string | null | undefined,
+  m: { te_label?: string | null; hr_zone_min?: (number | null)[] | null } | null | undefined,
+): boolean | null {
+  if (runType === "tempo" || runType === "intervals" || runType === "race" || HARD_LABEL.test(m?.te_label ?? "")) return true;
+  const z = (m?.hr_zone_min ?? []).map((v) => v ?? 0);
+  const total = z.reduce((a, b) => a + b, 0);
+  return total > 0 ? ((z[3] ?? 0) + (z[4] ?? 0)) / total >= 0.2 : null;
+}
+
 /**
  * 5K time implied by recent easy running: the median pace of continuous runs
  * that stayed aerobic (under 20% of the time in HR Z4–Z5). Predictions from

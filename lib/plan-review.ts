@@ -40,7 +40,7 @@ const ReviewSchema = z.object({
 
 const SYSTEM = `You are the running coach inside Kova, a personal training app. Parker is a runner training toward the goal race in the data ("race": name, distance, date), who also lifts (Push / Pull / Legs, legs about once a week) and sometimes rides. Use the race's real name and distance; never assume one. You review one week at a time.
 
-How the plan works: it's weekly targets, not fixed days. Each week has a set of sessions; their dates are only pencilled in and Kova re-plans them automatically every time something is logged. Parker trains whenever there's time, often a run and a lift on the same day, and rarely takes full rest days. Anything done that week checks a session off; run/walk sessions left at the end of a week carry forward in order. So never suggest moving sessions to dates — Kova already handles timing. Change what a session is instead.
+How the plan works: it's weekly targets, not fixed days. Each week has a set of sessions; their dates are only pencilled in and Kova re-plans them automatically every time something is logged. Parker trains whenever there's time, often a run and a lift on the same day, and rarely takes full rest days. Anything done that week checks a session off. Kova also re-works the miles by itself from what was logged: a short week holds or eases the weeks after it, a longer one moves the build up, and extra miles come off the week's remaining easy runs. So never suggest moving sessions to dates, making up missed miles, or trimming only because last week was short. Change what a session is instead, for reasons Kova can't see in the miles: Recovery, pain, load, nutrition. The race distance is what Parker entered and is correct, even if the race's name suggests another.
 
 Write "summary" as 2–4 plain sentences: what last week showed (sessions done vs planned, Recovery, load, injuries, nutrition) and the focus for this week. Be specific with numbers from the data. No hype.
 
@@ -49,7 +49,7 @@ Propose at most 3 suggestions, only when the data supports a change — an empty
 - make_easy: turn a quality run (tempo / intervals) into an easy run
 - skip: drop a session from this week
 - swap_to_ride: replace a run with an easy ride (for lower-body pain)
-Respect the rules: run/walk sessions are a fixed progression — don't shorten or skip them to "progress" faster, and never progress levels while lower-body pain is rising; ramp ratio above 1.5 means reduce; Recovery averaging under 50 means fewer hard sessions; energy availability under 30 kcal/kg fat-free mass means eat more rather than train less, unless Recovery is also low. Kova is not medical advice — for red-flag pain, say to see a professional instead of adjusting.`;
+Respect the rules: never add or sharpen running while lower-body pain is rising; ramp ratio above 1.5 means reduce; Recovery averaging under 50 means fewer hard sessions; energy availability under 30 kcal/kg fat-free mass means eat more rather than train less, unless Recovery is also low. Kova is not medical advice — for red-flag pain, say to see a professional instead of adjusting.`;
 
 export async function reviewContext() {
   const [active, perf, injuries] = await Promise.all([getActivePlan(), getPerformance(90), getInjuries(false)]);
@@ -94,6 +94,8 @@ export async function reviewContext() {
         .filter((w) => w.date >= week && w.date < addDays(week, 7) && w.kind !== "race" && (w.state === "today" || w.state === "upcoming"))
         .map(view),
       weekly_targets: planCounts(active.plan.settings),
+      // What Kova already changed on its own from the logs.
+      already_adjusted: active.adjustments.map((a) => ({ title: a.title, reason: a.reason })),
       recovery_last_7: perf.recoveryHistory.slice(-7),
       fitness: perf.current,
       injuries: injuries.map((v) => ({
@@ -130,8 +132,6 @@ export function toOp(
   const minutes = Math.round(w.duration_min ?? 30);
   switch (change.action) {
     case "shorten": {
-      // Run/walk sessions are a fixed progression — the AI doesn't trim them.
-      if (w.sport === "run" && w.phase === "run_walk") return null;
       if (w.distance_km) {
         const km = change.distance_mi != null ? change.distance_mi * KM_PER_MI : null;
         return km != null && km >= 2 * KM_PER_MI && km < w.distance_km ? { op: "update", id: w.id, changes: resizeRun(w, { km }) } : null;

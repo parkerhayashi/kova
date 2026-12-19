@@ -4,46 +4,39 @@
  * Weekly targets, not weekdays: each week gets N runs / lifts / rides and
  * scheduleWeek() gives them tentative days (re-flowed as the week goes).
  *
- * 1. Run/walk block: the remaining sessions of the current run/walk
- *    progression, in order, N per week. Each becomes steps.
- * 2. Continuous phase to race day: base → build → peak → taper, planned in
- *    miles. The long run ramps toward about race distance (capped at ~150 min
- *    of easy running) with a cutback every 4th week; easy runs grow; weekly
- *    miles rise at most ~10% a week. One quality session a week (strides →
- *    tempo / intervals → sustained tempo): tempo work is in minutes, interval
- *    reps in metres. Targets come from pace / HR zones.
- * 3. Lifts (Push / Pull / Legs) and rides; legs once a week by default,
+ * 1. Runs: base → build → peak → taper to race day, planned in miles.
+ *    projectWeeks() works out each week's miles. The long run ramps toward
+ *    about race distance (capped at ~150 min of easy running) with a cutback
+ *    every 4th week; easy runs grow; weekly miles rise at most ~10% a week.
+ *    Given the run log it replays the weeks so far, so a week that went
+ *    differently than planned changes every week after it. One quality
+ *    session a week (strides → tempo / intervals → sustained tempo): tempo
+ *    work is in minutes, interval reps in metres. Targets come from pace / HR
+ *    zones.
+ * 2. Lifts (Push / Pull / Legs) and rides; legs once a week by default,
  *    never the day before a long or quality run; taper and race week lighten
  *    everything.
  */
 import { addDays, daysBetween } from "@/lib/utils";
 import type { PaceZone } from "@/lib/performance";
-import type { PlanPhase, PlanSettings, PlanSport, PlanWorkout, RunType, WorkoutStep } from "@/types";
+import type { PlanBaseline, PlanPhase, PlanSettings, PlanSport, PlanWorkout, RunType, WorkoutStep } from "@/types";
 
 export type GeneratedWorkout = Omit<
   PlanWorkout,
   "id" | "plan_id" | "created_at" | "updated_at" | "planned_run_id" | "status"
 >;
 
-export type RunWalkItem = {
-  run_type: Exclude<RunType, "race">;
-  duration_min: number | null;
-  distance_km: number | null;
-  notes: string | null;
-};
-
 export type EngineInput = {
   /** First day the plan may schedule (usually tomorrow). */
   start: string;
   race: { date: string; km: number; name: string; estimate_min: number };
   settings: PlanSettings;
-  runWalk: RunWalkItem[];
   paceZones: PaceZone[] | null;
   /** Garmin HR zone floors (Z1–Z5). */
   hrFloors: number[] | null;
   /**
-   * Starting long run (km) when there's no run/walk block — from the longest
-   * recent continuous run, so the first continuous week isn't a jump.
+   * Longest recent continuous run (km): the first long run is ½ mi past it,
+   * so week one isn't a jump.
    */
   startLongKm?: number | null;
   /** Current easy pace (min/km) — turns miles into estimated minutes. */
@@ -95,6 +88,17 @@ export function planPace(workouts: Pick<PlanWorkout, "sport" | "kind" | "duratio
     .map((w) => w.duration_min! / w.distance_km!)
     .sort((a, b) => a - b);
   return paces.length ? paces[Math.floor(paces.length / 2)]! : DEFAULT_EASY_PACE;
+}
+
+/** Baseline for a plan saved before baselines were stored: its first long run and the pace it was built at. */
+export function baselineOf(workouts: PlanWorkout[], planStart: string, raceKm: number): PlanBaseline | null {
+  const runs = workouts.filter((w) => w.sport === "run" && w.phase !== "race" && w.distance_km && w.duration_min);
+  const long = runs.filter((w) => w.kind === "long").sort((a, b) => a.week_index - b.week_index)[0];
+  if (!long || long.week_index !== 0) return null;
+  const timed = runs.filter((w) => w.kind === "long" || w.title.startsWith("Easy run"));
+  const pace = timed.reduce((s, w) => s + w.duration_min!, 0) / timed.reduce((s, w) => s + w.distance_km!, 0);
+  const b = startBaseline({ planMonday: mondayOf(planStart), raceKm, startLongKm: long.distance_km! - KM_PER_MI / 2, easyPace: pace });
+  return { ...b, anchor: { ...b.anchor, long_km: long.distance_km! } };
 }
 
 const STRIDES: WorkoutStep = {
@@ -212,81 +216,6 @@ export function retarget(steps: WorkoutStep[] | null, t: ReturnType<typeof targe
   );
 }
 
-/** "5 min run / 1 min walk" → { run: 5, walk: 1 }. */
-export function parseRunWalk(notes: string | null): { run: number; walk: number } | null {
-  const m = notes?.match(/(\d+(?:\.\d+)?)\s*min(?:utes?)?\s*run\s*\/\s*(\d+(?:\.\d+)?)\s*min(?:utes?)?\s*walk/i);
-  return m ? { run: Number(m[1]), walk: Number(m[2]) } : null;
-}
-
-/**
- * Run/walk exactly as planned: "5 min run / 1 min walk" for 42 min is 7
- * rounds. Minutes that don't fill a round end as a run; "last N min
- * continuous" becomes a final continuous run. No warm-up / cool-down.
- */
-export function runWalkSteps(duration: number, run: number, walk: number, easy: string | null, continuousTail = 0): WorkoutStep[] {
-  const tail = Math.min(Math.max(0, continuousTail), duration);
-  const body = duration - tail;
-  const reps = Math.floor(body / (run + walk));
-  const rem = Math.round((body - reps * (run + walk)) * 10) / 10;
-  const out: WorkoutStep[] = [];
-  if (reps > 0) {
-    out.push({
-      label: `Run ${run} / walk ${walk}`,
-      repeat: reps,
-      steps: [
-        { label: "Run", minutes: run, target: easy },
-        { label: "Walk", minutes: walk },
-      ],
-    });
-  }
-  if (rem + tail > 0) out.push({ label: tail ? "Continuous run" : "Run", minutes: rem + tail, target: easy });
-  return out;
-}
-
-/** "last 10 min continuous" → 10. */
-export const continuousTail = (notes: string | null) => Number(notes?.match(/last\s+(\d+)\s*min(?:utes?)?\s+continuous/i)?.[1] ?? 0);
-
-export const easySteps = (duration: number, easy: string | null, strides = false): WorkoutStep[] => [
-  { label: "Easy run", minutes: duration - (strides ? 4 : 0), target: easy },
-  ...(strides ? [{ label: "Strides", repeat: 6, steps: [{ label: "Stride", minutes: 0.33, target: "relaxed fast" }, { label: "Walk back", minutes: 0.5 }] }] : []),
-];
-
-export function rwItemToWorkout(item: RunWalkItem, date: string, t: ReturnType<typeof targets>): Omit<GeneratedWorkout, "week_index"> {
-  const rw = parseRunWalk(item.notes);
-  const isTest = /time trial|5k test|test/i.test(item.notes ?? "") && item.run_type === "tempo";
-  if (isTest) {
-    return {
-      date,
-      sport: "run",
-      kind: "test",
-      title: "5K time trial",
-      phase: "run_walk",
-      duration_min: item.duration_min ?? 35,
-      distance_km: item.distance_km ?? 5,
-      steps: [{ label: "5K time trial — even effort, last mile hardest", minutes: null, target: "Best sustainable pace" }],
-      notes: item.notes,
-    };
-  }
-  // The queued minutes are the session — no rounding, no warm-up.
-  const duration = item.duration_min ?? (item.distance_km ? Math.round(item.distance_km * 8) : 30);
-  const long = item.run_type === "long";
-  const steps = rw
-    ? runWalkSteps(duration, rw.run, rw.walk, t.easy, continuousTail(item.notes))
-    : easySteps(duration, t.easy, /stride/i.test(item.notes ?? ""));
-  const label = rw ? `${long ? "Long run/walk" : "Run/walk"} ${rw.run}:${rw.walk}` : long ? "Long run" : "Easy run";
-  return {
-    date,
-    sport: "run",
-    kind: rw ? (long ? "long_run_walk" : "run_walk") : long ? "long" : "easy",
-    title: `${label} · ${duration} min`,
-    phase: "run_walk",
-    duration_min: duration,
-    distance_km: item.distance_km,
-    steps,
-    notes: item.notes,
-  };
-}
-
 // ---------------------------------------------------------------------------
 // Lifts — Push / Pull / Legs
 // ---------------------------------------------------------------------------
@@ -329,10 +258,11 @@ export function fuelRunType(kind: string): Exclude<RunType, "race"> | "race" {
 
 export type PlanPreview = {
   workouts: GeneratedWorkout[];
-  runWalkEnd: string | null;
   phases: { phase: PlanPhase; start: string; end: string }[];
   peakLongRunMin: number;
   peakLongRunKm: number;
+  /** Where the weekly miles start from — stored with the plan so they can be replayed. */
+  baseline: PlanBaseline;
 };
 
 /** Weekly targets from settings (legacy weekday plans fall back to their day counts). */
@@ -402,45 +332,39 @@ export function scheduleWeek(input: {
   // --- Runs ------------------------------------------------------------------
   const runFree = pool(runs.length).filter((d) => !booked.some((b) => b.sport === "run" && b.date === d));
   const runDays = spread(runFree.length >= runs.length ? runFree : pool(runs.length), runs.length).sort();
-  const sequential = runs.some((r) => r.kind.includes("run_walk"));
   const assignRuns = new Map<string, string>();
-  if (sequential) {
-    // Run/walk levels go in order.
-    runs.forEach((r, i) => assignRuns.set(r.id, runDays[i]!));
-  } else {
-    const slots = [...runDays];
-    const take = (pick: (d: string) => boolean, prefer: "first" | "last") => {
-      const idxs = slots.map((d, i) => (pick(d) ? i : -1)).filter((i) => i >= 0);
-      if (!idxs.length) return null;
-      const i = prefer === "first" ? idxs[0]! : idxs.at(-1)!;
-      return slots.splice(i, 1)[0]!;
-    };
-    const long = runs.find((r) => r.kind.startsWith("long"));
-    if (long) {
-      const wantsWeekend = input.weekendLongMin != null && (long.duration_min ?? 0) >= input.weekendLongMin;
-      const weekend = (d: string) => weekday(d) >= 5;
-      let day =
-        (wantsWeekend ? take(weekend, "first") : null) ?? take((d) => !input.avoidHard?.has(d), "last") ?? take(() => true, "last");
-      if (wantsWeekend && day && !weekend(day)) {
-        // Every slot is a weekday — move the long run onto a free weekend day.
-        const sat = input.days.find((d) => weekend(d) && !runDays.includes(d) && !input.rest?.has(d));
-        if (sat) day = sat;
-      }
-      if (day) assignRuns.set(long.id, day);
+  const slots = [...runDays];
+  const take = (pick: (d: string) => boolean, prefer: "first" | "last") => {
+    const idxs = slots.map((d, i) => (pick(d) ? i : -1)).filter((i) => i >= 0);
+    if (!idxs.length) return null;
+    const i = prefer === "first" ? idxs[0]! : idxs.at(-1)!;
+    return slots.splice(i, 1)[0]!;
+  };
+  const long = runs.find((r) => r.kind.startsWith("long"));
+  if (long) {
+    const wantsWeekend = input.weekendLongMin != null && (long.duration_min ?? 0) >= input.weekendLongMin;
+    const weekend = (d: string) => weekday(d) >= 5;
+    let day =
+      (wantsWeekend ? take(weekend, "first") : null) ?? take((d) => !input.avoidHard?.has(d), "last") ?? take(() => true, "last");
+    if (wantsWeekend && day && !weekend(day)) {
+      // Every slot is a weekday — move the long run onto a free weekend day.
+      const sat = input.days.find((d) => weekend(d) && !runDays.includes(d) && !input.rest?.has(d));
+      if (sat) day = sat;
     }
-    const longDay = long ? assignRuns.get(long.id) : undefined;
-    for (const q of runs.filter((r) => r !== long && QUALITY_KINDS.has(r.kind))) {
-      const ok = (d: string) =>
-        !input.avoidHard?.has(d) &&
-        (!longDay || Math.abs(daysBetween(d, longDay)) >= 2) &&
-        !booked.some((b) => b.sport === "run" && isHardKind(b.kind) && Math.abs(daysBetween(d, b.date)) < 2);
-      const day = take(ok, "first") ?? take((d) => !input.avoidHard?.has(d), "first") ?? take(() => true, "first");
-      if (day) assignRuns.set(q.id, day);
-    }
-    for (const r of runs.filter((r) => !assignRuns.has(r.id))) {
-      const day = take(() => true, "first") ?? input.days.at(-1)!;
-      assignRuns.set(r.id, day);
-    }
+    if (day) assignRuns.set(long.id, day);
+  }
+  const longDay = long ? assignRuns.get(long.id) : undefined;
+  for (const q of runs.filter((r) => r !== long && QUALITY_KINDS.has(r.kind))) {
+    const ok = (d: string) =>
+      !input.avoidHard?.has(d) &&
+      (!longDay || Math.abs(daysBetween(d, longDay)) >= 2) &&
+      !booked.some((b) => b.sport === "run" && isHardKind(b.kind) && Math.abs(daysBetween(d, b.date)) < 2);
+    const day = take(ok, "first") ?? take((d) => !input.avoidHard?.has(d), "first") ?? take(() => true, "first");
+    if (day) assignRuns.set(q.id, day);
+  }
+  for (const r of runs.filter((r) => !assignRuns.has(r.id))) {
+    const day = take(() => true, "first") ?? input.days.at(-1)!;
+    assignRuns.set(r.id, day);
   }
   for (const [id, d] of assignRuns) out.set(id, d);
 
@@ -505,6 +429,356 @@ export function scheduleWeek(input: {
 }
 
 // ---------------------------------------------------------------------------
+// Weekly miles — planned ahead, and replayed against what was actually run
+// ---------------------------------------------------------------------------
+
+/** A logged run, as the projection sees it. `hard`: null when there's no HR data to tell. */
+export type RunLog = { date: string; km: number; hard: boolean | null };
+
+export type WeekTarget = {
+  /** Monday of the week. */
+  week: string;
+  index: number;
+  phase: PlanPhase;
+  cutback: boolean;
+  longKm: number;
+  easyKm: number;
+  /** Where the build-phase speed work is up to (0 = first session). */
+  qualityStep: number;
+  /** The week's long run before any cutback or taper, unrounded. */
+  fullLongKm: number;
+  /** Full week as planned: the long run plus the other runs, counted as easy miles. */
+  totalKm: number;
+};
+
+/** A week that went differently enough to change the ones after it. */
+export type Deviation = { week: string; kind: "behind" | "ahead"; actualKm: number; plannedKm: number; longestKm: number; plannedLongKm: number };
+
+/** Phases by week, counted back from race day — these never move. */
+export function planShape(planMonday: string, raceDate: string) {
+  const raceWeek = mondayOf(raceDate);
+  const weeks: string[] = [];
+  for (let m = planMonday; m < raceWeek; m = addDays(m, 7)) weeks.push(m);
+  const n = weeks.length;
+  const taper = n >= 8 ? 2 : n >= 3 ? 1 : 0;
+  const peak = Math.max(0, Math.round((n - taper) * 0.2));
+  const build = Math.max(0, Math.round((n - taper) * 0.35));
+  const base = Math.max(0, n - taper - peak - build);
+  const phaseOf = (w: number): PlanPhase => (w < base ? "base" : w < base + build ? "build" : w < base + build + peak ? "peak" : "taper");
+  return { weeks, raceWeek, base, rampWeeks: Math.max(1, base + build), phaseOf };
+}
+
+/** Where a new plan starts from: the longest recent run, the race and the easy pace. */
+export function startBaseline(i: { planMonday: string; raceKm: number; startLongKm?: number | null; easyPace?: number | null }): PlanBaseline {
+  const pace = i.easyPace && i.easyPace > 0 ? i.easyPace : DEFAULT_EASY_PACE;
+  // Longest recent continuous run + ½ mi, else 45 min of easy running.
+  const startLong = i.startLongKm ? halfMiKm(i.startLongKm + KM_PER_MI / 2, 2) : halfMiKm(45 / pace, 2);
+  // Peak long run ≈ the race distance up to a half marathon (6 mi for 10K and
+  // shorter); past that, at least a half marathon or ¾ of the race (a 14.2 mi
+  // double → 13 mi, a marathon → ~20 mi). Never more than ~150 min of easy running.
+  const raceLong =
+    i.raceKm <= 10.5 ? Math.max(i.raceKm * 1.5, 6 * KM_PER_MI) : i.raceKm <= 21.2 ? i.raceKm : Math.max(21.1, i.raceKm * 0.75);
+  return {
+    week: i.planMonday,
+    pace,
+    peak_long_km: halfMiKm(Math.min(150 / pace, Math.max(startLong + 2 * KM_PER_MI, raceLong)), 2),
+    anchor: { week: 0, long_km: startLong, easy_km: 30 / pace },
+    prev_week_km: null,
+    prev_long_km: null,
+    best_week_km: 0,
+    best_long_km: 0,
+    short_weeks: 0,
+    rest_week: null,
+    long_ceiling: null,
+  };
+}
+
+const longRuns = (targets: WeekTarget[]): Record<string, number> => Object.fromEntries(targets.map((t) => [t.week, t.fullLongKm]));
+
+/**
+ * The same build with a different number of runs: it ramps on from last
+ * week's long run, and the long runs get no longer than they were going to be.
+ */
+export function reanchor(b: PlanBaseline, planMonday: string, upcoming: WeekTarget[]): PlanBaseline {
+  const ahead = upcoming.filter((t) => t.week >= b.week);
+  const now = ahead[0];
+  if (!now) return b;
+  // In the plan's first week there's no last week yet: grow from this one as planned.
+  const prevLong = b.prev_long_km ?? now.fullLongKm;
+  const prevWeek = b.prev_week_km ?? now.totalKm;
+  return {
+    ...b,
+    prev_long_km: prevLong,
+    prev_week_km: prevWeek,
+    best_long_km: Math.max(b.best_long_km, prevLong),
+    best_week_km: Math.max(b.best_week_km, prevWeek),
+    long_ceiling: longRuns(ahead),
+    anchor: { week: Math.round(daysBetween(b.week, planMonday) / 7) - 1, long_km: prevLong, easy_km: 2 * KM_PER_MI, moved: true },
+  };
+}
+
+/**
+ * Every week's miles from `baseline.week` to the taper. With a run log, the
+ * weeks so far are replayed. A week that went to plan changes nothing. One
+ * that fell well short holds the build where it was (it slides back a week,
+ * never a catch-up); more in a row step it down, and getting back to miles
+ * you've already handled goes quicker than new ones. A week that went further
+ * moves the build up from there. New miles always stay inside the same limits
+ * (~10% more a week, long run at most a mile longer).
+ *
+ * It's a function of the logs, not of the stored plan, so re-running it can't
+ * compound and a late-synced run corrects itself.
+ */
+export function projectWeeks(i: {
+  planMonday: string;
+  raceDate: string;
+  runs: number;
+  baseline: PlanBaseline;
+  log?: RunLog[];
+  today?: string;
+  /** Weeks before this Monday are over and fully synced; later ones only count when they run ahead. */
+  settledBefore?: string;
+  /** Build-phase speed sessions missed so far — later ones pick up where they left off. */
+  qualityMissed?: number;
+}): { targets: WeekTarget[]; deviations: Deviation[]; startOf: Map<string, PlanBaseline> } {
+  const shape = planShape(i.planMonday, i.raceDate);
+  const { pace, peak_long_km: peakKm } = i.baseline;
+  let { anchor, prev_week_km: prevWeek, prev_long_km: prevLong, best_week_km: bestWeek, best_long_km: bestLong, short_weeks: short, rest_week: restWeek, long_ceiling: ceiling } = i.baseline;
+  const targets: WeekTarget[] = [];
+  const deviations: Deviation[] = [];
+  const startOf = new Map<string, PlanBaseline>();
+  // Judged on a full week: the long run plus the other runs as easy.
+  const fullWeek = (l: number, e: number) => l + e * Math.max(0, i.runs - 1);
+
+  shape.weeks.forEach((week, w) => {
+    if (week < i.baseline.week) return;
+    startOf.set(week, {
+      ...i.baseline,
+      week,
+      anchor,
+      prev_week_km: prevWeek,
+      prev_long_km: prevLong,
+      best_week_km: bestWeek,
+      best_long_km: bestLong,
+      short_weeks: short,
+      rest_week: restWeek,
+      long_ceiling: ceiling,
+    });
+    const phase = shape.phaseOf(w);
+    const taper = phase === "taper";
+    // Every 4th week backs off — unless one of the last two already was a rest.
+    const cutback = !taper && w > 0 && (w + 1) % 4 === 0;
+    const progress = Math.min(1, Math.max(0, w - anchor.week) / Math.max(1, shape.rampWeeks - 1 - anchor.week));
+    let longKm = phase === "peak" || taper ? peakKm : Math.min(peakKm, anchor.long_km + (peakKm - anchor.long_km) * progress);
+    let easyKm = anchor.easy_km + (Math.max(45 / pace, anchor.easy_km) - anchor.easy_km) * progress;
+    // The long run grows at most a mile a week and weekly miles ~10%, on
+    // unrounded numbers so rounding can't compound. Cutbacks and the taper
+    // come off the capped week.
+    if (prevLong) longKm = Math.min(longKm, prevLong + KM_PER_MI);
+    if (ceiling?.[week]) longKm = Math.min(longKm, ceiling[week]);
+    if (prevWeek) {
+      let cap = Math.max(prevWeek * 1.1, prevWeek + KM_PER_MI / 2);
+      if (prevWeek < bestWeek) cap = Math.max(cap, Math.min(bestWeek, Math.max(prevWeek * 1.25, prevWeek + 1.5 * KM_PER_MI)));
+      // Once the build has moved, the long run comes first: easy runs wait at their level.
+      if (anchor.moved && i.runs > 1 && fullWeek(longKm, easyKm) > cap) {
+        easyKm = Math.max(Math.min(easyKm, anchor.easy_km), (cap - longKm) / (i.runs - 1));
+      }
+      const total = fullWeek(longKm, easyKm);
+      if (total > cap) {
+        // Keep the long run you've already reached; the easy runs give first.
+        const long = Math.max((longKm * cap) / total, Math.min(longKm, prevLong ?? 0, cap));
+        easyKm = i.runs > 1 ? (cap - long) / (i.runs - 1) : easyKm;
+        longKm = long;
+      }
+    }
+    const full = { week: fullWeek(longKm, easyKm), long: longKm, easy: easyKm };
+    const factor = taper ? (w === shape.weeks.length - 1 ? 0.6 : 0.75) : 1;
+    const backOff = cutback && (restWeek == null || w - restWeek > 2);
+    const long = halfMiKm(longKm * factor * (backOff ? 0.75 : 1), 2);
+    const easy = halfMiKm(easyKm * factor * (backOff ? 0.85 : 1), 2);
+    const planned = fullWeek(long, easy);
+    targets.push({
+      week,
+      index: w,
+      phase,
+      cutback,
+      longKm: long,
+      easyKm: easy,
+      qualityStep: Math.max(0, w - shape.base - (i.qualityMissed ?? 0)),
+      fullLongKm: full.long,
+      totalKm: planned,
+    });
+    if (taper) return;
+
+    // If the week goes to plan, the next one builds on it.
+    let nextWeek = backOff ? prevWeek : full.week;
+    let nextLong = backOff ? prevLong : full.long;
+    let fellShort = false;
+
+    const over = !!i.settledBefore && week < i.settledBefore;
+    const started = !!i.today && week <= i.today;
+    if (i.log && (over || started)) {
+      const runs = i.log.filter((r) => r.date >= week && r.date <= addDays(week, 6));
+      const actual = runs.reduce((s, r) => s + r.km, 0);
+      const longest = Math.max(0, ...runs.map((r) => r.km));
+      // A back-off week only counts as "ahead" when it beats a normal week.
+      const beatWeek = Math.max(planned, backOff ? (prevWeek ?? 0) : 0);
+      const beatLong = Math.max(long, backOff ? (prevLong ?? 0) : 0);
+      const weekUp = actual > beatWeek * 1.2;
+      const longUp = longest > beatLong + 0.9 * KM_PER_MI;
+      const weekDown = over && actual < planned * (backOff ? 0.5 : 0.7);
+      const longDown = over && !backOff && longest < long * 0.75;
+      if (weekUp || longUp || weekDown || longDown) {
+        const recentLongest = Math.max(0, ...i.log.filter((r) => r.date <= addDays(week, 6) && r.date > addDays(week, -15)).map((r) => r.km));
+        // Extra miles count, up to a point: one big week isn't a new normal.
+        // The first short week holds the level you'd reached; each one after it
+        // takes some off, down to 60% of your best.
+        fellShort = !weekUp && !longUp;
+        const keep = short > 0 ? 0.85 : 1;
+        if (weekUp) nextWeek = Math.min(actual, beatWeek * 1.25);
+        else if (weekDown) nextWeek = Math.max(Math.min(actual, full.week), (prevWeek ?? full.week * 0.85) * keep, bestWeek * 0.6);
+        if (longUp) nextLong = Math.min(longest, beatLong + 2 * KM_PER_MI);
+        // Short of the long run: whatever you've covered in the last 3 weeks still counts.
+        else if (longDown) nextLong = Math.min(full.long, Math.max(recentLongest, (prevLong ?? full.long * 0.85) * keep, bestLong * 0.6));
+        // Falling short never makes a later long run longer than it was going
+        // to be; going further lifts that limit.
+        ceiling = fellShort
+          ? longRuns(
+              projectWeeks({
+                ...i,
+                log: undefined,
+                baseline: {
+                  ...i.baseline,
+                  week: addDays(week, 7),
+                  anchor,
+                  prev_week_km: backOff ? prevWeek : full.week,
+                  prev_long_km: backOff ? prevLong : full.long,
+                  best_week_km: Math.max(bestWeek, full.week),
+                  best_long_km: Math.max(bestLong, full.long),
+                  short_weeks: 0,
+                  rest_week: restWeek,
+                  long_ceiling: ceiling,
+                },
+              }).targets,
+            )
+          : null;
+        const others = runs.length > 1 ? (actual - longest) / (runs.length - 1) : 0;
+        anchor = {
+          week: w,
+          long_km: nextLong ?? full.long,
+          easy_km: weekUp ? Math.max(full.easy, Math.min(others, full.easy * 1.5)) : Math.min(full.easy, anchor.easy_km),
+          moved: true,
+        };
+        if (over && actual < planned * 0.6) restWeek = w;
+        deviations.push({
+          week,
+          kind: weekUp || (longUp && !weekDown) ? "ahead" : "behind",
+          actualKm: actual,
+          plannedKm: planned,
+          longestKm: longest,
+          plannedLongKm: long,
+        });
+      }
+    }
+    short = fellShort ? short + 1 : 0;
+    prevWeek = nextWeek;
+    prevLong = nextLong;
+    bestWeek = Math.max(bestWeek, nextWeek ?? 0);
+    bestLong = Math.max(bestLong, nextLong ?? 0);
+  });
+  return { targets, deviations, startOf };
+}
+
+// ---------------------------------------------------------------------------
+// Sessions for a week
+// ---------------------------------------------------------------------------
+
+export type Draft = Omit<GeneratedWorkout, "date" | "week_index">;
+export type RunRole = "long" | "quality" | "easy";
+type RunContext = { pace: number; t: ReturnType<typeof targets>; zones: PaceZone[] | null };
+
+/** A week's runs: the long run, one quality session (not in a cutback), the rest easy. */
+export const runRoles = (n: number, cutback: boolean): RunRole[] =>
+  Array.from({ length: n }, (_, k) => (k === 0 ? "long" : k === 1 && !cutback ? "quality" : "easy"));
+
+export function runDraft(role: RunRole, wt: WeekTarget, ctx: RunContext, km?: number): Draft {
+  const { pace, t } = ctx;
+  if (role === "quality") return qualitySession(wt.phase, wt.qualityStep, km ?? wt.easyKm, pace, t, ctx.zones);
+  if (role === "easy") return { sport: "run", phase: wt.phase, notes: null, ...easyRunFields(km ?? wt.easyKm, pace, t.easy) };
+  const longKm = km ?? wt.longKm;
+  const longMin = Math.round(longKm * pace);
+  const steady = halfMiKm(Math.min(2 * KM_PER_MI, longKm / 4));
+  return {
+    sport: "run",
+    kind: "long",
+    title: `Long run · ${fmtMi(longKm)}`,
+    phase: wt.phase,
+    duration_min: longMin,
+    distance_km: longKm,
+    steps:
+      wt.phase === "peak" && longMin >= 60
+        ? [
+            { label: "Easy", km: r2(longKm - steady), target: t.easy },
+            { label: "Steady finish", km: steady, target: t.steady },
+          ]
+        : [{ label: "Long easy run", km: longKm, target: t.easy }],
+    notes: longMin >= 75 ? "Fuel: take gels from ~45 min (Kova adds the carbs to that day's target)." : null,
+  };
+}
+
+/** Race week: up to two short shakeouts. */
+export const shakeoutCount = (runs: number) => Math.min(2, Math.max(1, runs - 1));
+export const shakeoutDraft = (ctx: RunContext): Draft => ({
+  sport: "run",
+  phase: "race",
+  notes: "Keep it short and easy.",
+  ...easyRunFields(2 * KM_PER_MI, ctx.pace, ctx.t.easy, { strides: true, label: "Shakeout" }),
+});
+
+/** Sessions a full week gets in each phase — the taper and race week lighten everything. */
+export const liftCount = (phase: PlanPhase, lifts: number) => (phase === "race" ? Math.min(lifts, 2) : phase === "taper" ? Math.min(lifts, 3) : lifts);
+export const rideCount = (phase: PlanPhase, rides: number) => (phase === "race" ? 0 : rides);
+
+/** `n` lifts: legs first, then push / pull alternating from `next`; light full-body in the taper. */
+export function liftKinds(phase: PlanPhase, n: number, legsPerWeek: number, next: "push" | "pull"): { kinds: LiftKind[]; next: "push" | "pull" } {
+  const light = phase === "taper" || phase === "race";
+  const legs = light || n < 2 ? 0 : Math.min(legsPerWeek, n - 1);
+  const kinds = Array.from({ length: n }, (_, k): LiftKind => {
+    if (light || n === 1) return "full";
+    if (k < legs) return "legs";
+    const kind = next;
+    next = kind === "push" ? "pull" : "push";
+    return kind;
+  });
+  return { kinds, next };
+}
+
+export const liftDraft = (kind: LiftKind, phase: PlanPhase): Draft => ({
+  sport: "lift",
+  kind,
+  title: liftTitle(kind),
+  phase,
+  duration_min: kind === "full" ? 35 : 50,
+  distance_km: null,
+  steps: null,
+  notes: liftNotes(kind),
+});
+
+export function rideDraft(phase: PlanPhase, easy: string | null): Draft {
+  const minutes = phase === "taper" ? 30 : phase === "build" || phase === "peak" ? 60 : 45;
+  return {
+    sport: "ride",
+    kind: "endurance",
+    title: `Easy ride · ${minutes} min`,
+    phase,
+    duration_min: minutes,
+    distance_km: null,
+    steps: [{ label: "Endurance ride", minutes, target: easy }],
+    notes: "Aerobic cross-training — keep it conversational.",
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Generation
 // ---------------------------------------------------------------------------
 
@@ -513,195 +787,49 @@ export function generatePlan(input: EngineInput): PlanPreview {
   const t = targets(input);
   const c = planCounts(settings);
   const planMonday = mondayOf(input.start);
-  const raceWeek = mondayOf(race.date);
-  const lastDay = addDays(race.date, -1);
+  const shape = planShape(planMonday, race.date);
+  const { raceWeek } = shape;
+  const weeks = [...shape.weeks, raceWeek];
+  const baseline = startBaseline({ planMonday, raceKm: race.km, startLongKm: input.startLongKm, easyPace: input.easyPace });
+  const ctx: RunContext = { pace: baseline.pace, t, zones: input.paceZones };
 
-  type Draft = Omit<GeneratedWorkout, "date" | "week_index"> & { week: string };
-  const drafts: Draft[] = [];
-  const weeks: string[] = [];
-  for (let m = planMonday; m <= raceWeek; m = addDays(m, 7)) weeks.push(m);
+  const drafts: (Draft & { week: string })[] = [];
   const daysIn = (m: string, endOffset = 0) =>
     dayRange(m < input.start ? input.start : m, [addDays(m, 6), addDays(race.date, -1 - endOffset)].sort()[0]!);
-  /** Targets scale down for a partial first week. */
   /**
    * The first week: what's left of the target after what was already logged
    * that week (or, without that, the target scaled to the days left).
    */
-  const scaled = (n: number, m: string, sport: "runs" | "lifts" | "rides" = "runs") => {
+  const scaled = (n: number, m: string, sport: "runs" | "lifts" | "rides") => {
     const days = daysIn(m).length;
     if (m === planMonday && input.doneFirstWeek) return Math.max(0, Math.min(days, n - input.doneFirstWeek[sport]));
     return Math.min(n, Math.ceil((n * days) / 7));
   };
 
-  // --- 1. Run/walk block: the queue in order, `runs` a week ------------------
-  const queue = [...input.runWalk];
-  let rwWeeks = 0;
-  for (const m of weeks) {
-    if (!queue.length || m === raceWeek) break;
-    for (const item of queue.splice(0, scaled(c.runs, m))) {
-      const { date: _d, ...w } = rwItemToWorkout(item, m, t);
-      void _d;
-      drafts.push({ ...w, week: m });
-    }
-    rwWeeks++;
-  }
-
-  // --- 2. Continuous phase ----------------------------------------------------
-  const contWeeks = weeks.slice(rwWeeks).filter((m) => m !== raceWeek);
-  const nWeeks = contWeeks.length;
-  const taperWeeks = nWeeks >= 8 ? 2 : nWeeks >= 3 ? 1 : 0;
-  const peakWeeks = Math.max(0, Math.round((nWeeks - taperWeeks) * 0.2));
-  const buildWeeks = Math.max(0, Math.round((nWeeks - taperWeeks) * 0.35));
-  const baseWeeks = Math.max(0, nWeeks - taperWeeks - peakWeeks - buildWeeks);
-  const phaseOf = (w: number): PlanPhase =>
-    w < baseWeeks ? "base" : w < baseWeeks + buildWeeks ? "build" : w < baseWeeks + buildWeeks + peakWeeks ? "peak" : "taper";
-  const pace = input.easyPace && input.easyPace > 0 ? input.easyPace : DEFAULT_EASY_PACE;
-  const rwLongs = drafts.filter((w) => w.kind.startsWith("long")).map((w) => w.duration_min ?? 0);
-  // Long runs ramp from the run/walk block's last long session, else from the
-  // longest recent continuous run (+½ mi), else 45 min of easy running.
-  const startLongKm = rwLongs.length
-    ? halfMiKm(Math.max(45, ...rwLongs) / pace, 2)
-    : input.startLongKm
-      ? halfMiKm(input.startLongKm + KM_PER_MI / 2, 2)
-      : halfMiKm(45 / pace, 2);
-  // Peak long run ≈ the race distance up to a half marathon (6 mi for 10K and
-  // shorter); past that, at least a half marathon or ¾ of the race (a 14.2 mi
-  // double → 13 mi, a marathon → ~20 mi). Never more than ~150 min of easy running.
-  const raceLong =
-    race.km <= 10.5 ? Math.max(race.km * 1.5, 6 * KM_PER_MI) : race.km <= 21.2 ? race.km : Math.max(21.1, race.km * 0.75);
-  const peakLongKm = halfMiKm(Math.min(150 / pace, Math.max(startLongKm + 2 * KM_PER_MI, raceLong)), 2);
-  const rampWeeks = Math.max(1, baseWeeks + buildWeeks);
-  /** Last full (non-cutback) week's miles, unrounded — the base for the ~10% cap. */
-  let prevWeekKm = 0;
-  let prevLongKm = 0;
-
+  // --- 1. Runs ------------------------------------------------------------------
   const phases: PlanPreview["phases"] = [];
-  if (rwWeeks) phases.push({ phase: "run_walk", start: input.start, end: addDays(weeks[rwWeeks - 1]!, 6) });
-  contWeeks.forEach((monday, w) => {
-    const phase = phaseOf(w);
+  for (const wt of projectWeeks({ planMonday, raceDate: race.date, runs: c.runs, baseline }).targets) {
     const last = phases.at(-1);
-    if (last?.phase === phase) last.end = addDays(monday, 6);
-    else phases.push({ phase, start: monday < input.start ? input.start : monday, end: addDays(monday, 6) });
+    if (last?.phase === wt.phase) last.end = addDays(wt.week, 6);
+    else phases.push({ phase: wt.phase, start: wt.week < input.start ? input.start : wt.week, end: addDays(wt.week, 6) });
+    for (const role of runRoles(scaled(c.runs, wt.week, "runs"), wt.cutback)) drafts.push({ ...runDraft(role, wt, ctx), week: wt.week });
+  }
+  phases.push({ phase: "race", start: raceWeek < input.start ? input.start : raceWeek, end: race.date });
+  for (let k = 0; k < shakeoutCount(c.runs); k++) drafts.push({ ...shakeoutDraft(ctx), week: raceWeek });
 
-    const cutback = phase !== "taper" && w > 0 && (w + 1) % 4 === 0;
-    const taperFactor = phase === "taper" ? (w === nWeeks - 1 ? 0.6 : 0.75) : 1;
-    const ramp = Math.min(1, w / Math.max(1, rampWeeks - 1));
-    let longKm = phase === "peak" ? peakLongKm : startLongKm + (peakLongKm - startLongKm) * ramp;
-    let easyKm = (30 + 15 * ramp) / pace;
-    // Miles rise at most ~10% a week (judged on a full week: the long run plus
-    // the other runs as easy), on unrounded numbers so rounding can't compound.
-    // Cutbacks and the taper come off the capped week.
-    const fullWeek = (l: number, e: number) => l + e * Math.max(0, c.runs - 1);
-    if (phase !== "taper") {
-      // …and the long run grows at most a mile a week.
-      if (prevLongKm > 0) longKm = Math.min(longKm, prevLongKm + KM_PER_MI);
-      if (prevWeekKm > 0) {
-        const cap = Math.max(prevWeekKm * 1.1, prevWeekKm + KM_PER_MI / 2);
-        const total = fullWeek(longKm, easyKm);
-        if (total > cap) {
-          longKm *= cap / total;
-          easyKm *= cap / total;
-        }
-      }
-      if (!cutback) {
-        prevWeekKm = fullWeek(longKm, easyKm);
-        prevLongKm = longKm;
-      }
-    }
-    if (cutback) {
-      longKm *= 0.75;
-      easyKm *= 0.85;
-    }
-    longKm = halfMiKm(longKm * taperFactor, 2);
-    easyKm = halfMiKm(easyKm * taperFactor, 2);
-    const n = scaled(c.runs, monday);
-    if (n === 0) return;
-    const longMin = Math.round(longKm * pace);
-    const steady = halfMiKm(Math.min(2 * KM_PER_MI, longKm / 4));
-    const steadyFinish = phase === "peak" && longMin >= 60;
-    drafts.push({
-      week: monday,
-      sport: "run",
-      kind: "long",
-      title: `Long run · ${fmtMi(longKm)}`,
-      phase,
-      duration_min: longMin,
-      distance_km: longKm,
-      steps: steadyFinish
-        ? [
-            { label: "Easy", km: r2(longKm - steady), target: t.easy },
-            { label: "Steady finish", km: steady, target: t.steady },
-          ]
-        : [{ label: "Long easy run", km: longKm, target: t.easy }],
-      notes: longMin >= 75 ? "Fuel: take gels from ~45 min (Kova adds the carbs to that day's target)." : null,
-    });
-    for (let k = 1; k < n; k++) {
-      if (k === 1 && !cutback && n >= 2) {
-        const { date: _d, ...q } = qualitySession(monday, phase, w - baseWeeks, easyKm, pace, t, input.paceZones);
-        void _d;
-        drafts.push({ ...q, week: monday });
-      } else {
-        drafts.push({ week: monday, sport: "run", phase, notes: null, ...easyRunFields(easyKm, pace, t.easy) });
-      }
-    }
+  // --- 2. Lifts (Push / Pull / Legs) & rides --------------------------------------
+  let next: "push" | "pull" = "push";
+  weeks.forEach((m, w) => {
+    const phase = m === raceWeek ? "race" : shape.phaseOf(w);
+    const light = phase === "taper" || phase === "race";
+    const lifts = liftKinds(phase, light ? liftCount(phase, c.lifts) : scaled(c.lifts, m, "lifts"), c.legs, next);
+    next = lifts.next;
+    for (const kind of lifts.kinds) drafts.push({ ...liftDraft(kind, phase), week: m });
+    const rides = phase === "race" ? 0 : scaled(c.rides, m, "rides");
+    for (let k = 0; k < rides; k++) drafts.push({ ...rideDraft(phase, t.easy), week: m });
   });
 
-  // Race week: up to two short shakeouts; race day itself is fixed.
-  if (raceWeek >= planMonday) {
-    phases.push({ phase: "race", start: raceWeek < input.start ? input.start : raceWeek, end: race.date });
-    for (let k = 0; k < Math.min(2, Math.max(1, c.runs - 1)); k++) {
-      drafts.push({
-        week: raceWeek,
-        sport: "run",
-        phase: "race",
-        notes: "Keep it short and easy.",
-        ...easyRunFields(2 * KM_PER_MI, pace, t.easy, { strides: true, label: "Shakeout" }),
-      });
-    }
-  }
-  const phaseOfWeek = (m: string): PlanPhase =>
-    m === raceWeek ? "race" : (phases.find((p) => addDays(m, 6) >= p.start && m <= p.end)?.phase ?? "base");
-
-  // --- 3. Lifts (Push / Pull / Legs) & rides -----------------------------------
-  let nextUpper: "push" | "pull" = "push";
-  for (const m of weeks) {
-    const phase = phaseOfWeek(m);
-    const light = phase === "taper" || phase === "race";
-    const n = phase === "race" ? Math.min(c.lifts, 2) : phase === "taper" ? Math.min(c.lifts, 3) : scaled(c.lifts, m, "lifts");
-    const legs = light || n < 2 ? 0 : Math.min(c.legs, n - 1);
-    for (let k = 0; k < n; k++) {
-      const kind: LiftKind = light || n === 1 ? "full" : k < legs ? "legs" : nextUpper;
-      if (kind === "push" || kind === "pull") nextUpper = kind === "push" ? "pull" : "push";
-      drafts.push({
-        week: m,
-        sport: "lift",
-        kind,
-        title: liftTitle(kind),
-        phase,
-        duration_min: kind === "full" ? 35 : 50,
-        distance_km: null,
-        steps: null,
-        notes: liftNotes(kind),
-      });
-    }
-    if (phase === "race") continue;
-    const minutes = phase === "taper" ? 30 : phase === "build" || phase === "peak" ? 60 : 45;
-    for (let k = 0; k < scaled(c.rides, m, "rides"); k++) {
-      drafts.push({
-        week: m,
-        sport: "ride",
-        kind: "endurance",
-        title: `Easy ride · ${minutes} min`,
-        phase,
-        duration_min: minutes,
-        distance_km: null,
-        steps: [{ label: "Endurance ride", minutes, target: t.easy }],
-        notes: "Aerobic cross-training — keep it conversational.",
-      });
-    }
-  }
-
-  // --- 4. Tentative days ----------------------------------------------------------
+  // --- 3. Tentative days ------------------------------------------------------------
   const out: GeneratedWorkout[] = [];
   const booked: Booked[] = [];
   weeks.forEach((m, wi) => {
@@ -731,39 +859,35 @@ export function generatePlan(input: EngineInput): PlanPreview {
     phase: "race",
     duration_min: Math.round(race.estimate_min),
     distance_km: race.km,
-    steps: [{ label: "Race", minutes: null, target: "Start conservatively; run/walk if that's what your long runs used" }],
+    steps: [{ label: "Race", minutes: null, target: "Start conservatively" }],
     notes: null,
   });
-  void lastDay;
 
   out.sort((a, b) => a.date.localeCompare(b.date) || sportOrder(a.sport) - sportOrder(b.sport));
-  const rwDates = out.filter((w) => w.phase === "run_walk").map((w) => w.date).sort();
-  return { workouts: out, runWalkEnd: rwDates.at(-1) ?? null, phases, peakLongRunMin: Math.round(peakLongKm * pace), peakLongRunKm: peakLongKm };
+  return { workouts: out, phases, peakLongRunMin: Math.round(baseline.peak_long_km * baseline.pace), peakLongRunKm: baseline.peak_long_km, baseline };
 }
 
 const sportOrder = (s: PlanSport) => (s === "run" ? 0 : s === "ride" ? 1 : 2);
 
 function qualitySession(
-  date: string,
   phase: PlanPhase,
   buildWeek: number,
   easyKm: number,
   pace: number,
   t: ReturnType<typeof targets>,
   zones: PaceZone[] | null,
-): Omit<GeneratedWorkout, "week_index"> {
+): Draft {
   if (phase === "base") {
-    return { date, sport: "run", phase, notes: null, ...easyRunFields(easyKm, pace, t.easy, { strides: true }) };
+    return { sport: "run", phase, notes: null, ...easyRunFields(easyKm, pace, t.easy, { strides: true }) };
   }
   // Tempo work is timed — effort for a set time, whatever the day's pace.
   // The title carries a rough distance at threshold pace (jogs at easy pace).
   // Zones from easy-only efforts can sit slower than easy pace; never estimate slower than 90% of it.
   const threshold = Math.min(zonePace(zones, "threshold") ?? Infinity, pace * 0.9);
-  const tempo = (title: string, reps: number, mins: number): Omit<GeneratedWorkout, "week_index"> => {
+  const tempo = (title: string, reps: number, mins: number): Draft => {
     const jog = reps > 1 ? 2 : 0;
     const km = reps * (mins / threshold + jog / pace);
     return {
-      date,
       sport: "run",
       kind: "tempo",
       title: `${title} · ${approxMi(km)}`,
@@ -790,7 +914,6 @@ function qualitySession(
   const interval = Math.min(zonePace(zones, "interval") ?? Infinity, pace * 0.8);
   const km = reps * rep + (reps * 2) / pace;
   return {
-    date,
     sport: "run",
     kind: "intervals",
     title: `Intervals ${reps} × 800 m · ${approxMi(km)}`,
@@ -800,15 +923,4 @@ function qualitySession(
     steps: [{ label: "Intervals", repeat: reps, steps: [{ label: "Hard", km: rep, target: t.interval }, { label: "Easy jog", minutes: 2 }] }],
     notes: null,
   };
-}
-
-/** Total minutes of a step list (repeats expanded). */
-export function stepsMinutes(steps: WorkoutStep[] | null): number | null {
-  if (!steps) return null;
-  let total = 0;
-  for (const s of steps) {
-    if (s.steps && s.repeat) total += (stepsMinutes(s.steps) ?? 0) * s.repeat;
-    else total += s.minutes ?? 0;
-  }
-  return Math.round(total);
 }

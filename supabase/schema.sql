@@ -812,7 +812,7 @@ create table if not exists training_plans (
   goal_race_id          uuid references planned_runs (id) on delete set null,
   start_date            date not null,
   end_date              date not null,
-  settings              jsonb not null,   -- run / lift / ride days, long-run day, goal time
+  settings              jsonb not null,   -- runs / lifts / rides a week, goal time, baseline the weekly miles build from
   status                text not null default 'active' check (status in ('active', 'archived')),
   created_at            timestamptz default now(),
   updated_at            timestamptz default now()
@@ -823,9 +823,9 @@ create table if not exists plan_workouts (
   plan_id               uuid not null references training_plans (id) on delete cascade,
   date                  date not null,
   sport                 text not null check (sport in ('run', 'lift', 'ride')),
-  kind                  text not null,    -- run: run_walk, easy, long, tempo, intervals, test, race…; lift: push / pull / legs / full; ride: endurance
+  kind                  text not null,    -- run: easy, long, tempo, intervals, test, race…; lift: push / pull / legs / full; ride: endurance
   title                 text not null,
-  phase                 text not null,    -- run_walk, base, build, peak, taper, race
+  phase                 text not null,    -- base, build, peak, taper, race
   week_index            int  not null,
   duration_min          float,
   distance_km           float,
@@ -849,7 +849,7 @@ create table if not exists plan_suggestions (
   source                text not null check (source in ('rules', 'ai', 'auto')),
   title                 text not null,
   reason                text not null,
-  ops                   jsonb not null,   -- [{ op: 'update' | 'insert' | 'skip', … }]
+  ops                   jsonb not null,   -- [{ op: 'update' | 'insert' | 'skip' | 'remove' | 'targets', … }]
   status                text not null default 'pending' check (status in ('pending', 'accepted', 'dismissed')),
   created_at            timestamptz default now(),
   resolved_at           timestamptz,

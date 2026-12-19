@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import {
+  adjustPlan,
   createPlan,
   moveWorkout,
   resolveSuggestion,
@@ -9,6 +10,7 @@ import {
   setWorkoutSkipped,
   type CreatePlanInput,
 } from "@/lib/data/plan";
+import type { PlanSettings } from "@/types";
 
 function refresh() {
   revalidatePath("/training");
@@ -19,6 +21,11 @@ function refresh() {
 
 export async function createPlanAction(input: CreatePlanInput): Promise<void> {
   await createPlan(input);
+  refresh();
+}
+
+export async function adjustPlanAction(settings: PlanSettings): Promise<void> {
+  await adjustPlan(settings);
   refresh();
 }
 

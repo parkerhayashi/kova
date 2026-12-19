@@ -1,35 +1,34 @@
 /**
  * Plan adaptation — pure.
  *
- * reconcile(): follows what Parker actually did and is applied automatically.
- * Plans are weekly targets: whatever is logged in a week checks off that
- * week's sessions (lifts by Push / Pull / Legs), the rest re-flows over the
- * days left (easy-only or rest today when Recovery is low), run/walk sessions
- * left at the end of a week carry forward in order, and a cut-short run/walk
- * repeats its level.
+ * matchSessions(): which planned session each logged workout was. Plans are
+ * weekly targets, so it's by week, and by what the workout actually was: how
+ * far, how hard, which lift.
  *
- * proposeChanges(): judgment calls (injury, pain, ramp rate) — stored
- * as suggestions; nothing changes until one is accepted.
+ * reconcile(): follows what Parker actually did and is applied automatically:
+ * done sessions move to the day they were done, the miles still to come follow
+ * the miles run (lib/plan-volume.ts), and what's left of the week re-flows
+ * over the days left (easy-only or rest today when Recovery is low).
+ *
+ * proposeChanges(): judgment calls (injury, pain, ramp rate, a different
+ * number of sessions a week) — stored as suggestions; nothing changes until
+ * one is accepted.
  */
-import { addDays, daysBetween } from "@/lib/utils";
+import { addDays } from "@/lib/utils";
 import {
   dayRange,
   easyRunFields,
   liftNotes,
   liftTitle,
   mondayOf,
-  parseRunWalk,
-  planCounts,
   planPace,
   resizeRun,
-  runWalkSteps,
-  scheduleWeek,
-  stepsMinutes,
   weekday,
   WEEKDAYS,
   type Booked,
   type LiftKind,
 } from "@/lib/plan-engine";
+import { runRole, targetSuggestions, volumeChanges, type VolumeInput } from "@/lib/plan-volume";
 import type { PlanOp, PlanSettings, PlanWorkout } from "@/types";
 
 export type WorkoutState = "done" | "missed" | "skipped" | "today" | "upcoming";
@@ -42,9 +41,12 @@ export type AdaptWorkout = PlanWorkout & {
   actual_date?: string | null;
   /** Lift kind of the matched Hevy workout (from its title). */
   actual_kind?: LiftKind | null;
+  /** Distance of the matched run (km), and whether it was run hard (null: no HR data). */
+  actual_km?: number | null;
+  actual_hard?: boolean | null;
 };
 
-export type Proposal = { key: string; title: string; reason: string; ops: PlanOp[]; silent?: boolean };
+export type Proposal = { key: string; title: string; reason: string; ops: PlanOp[]; silent?: boolean; /** Replaces the line shown for the same key. */ overwrite?: boolean };
 
 export type AdaptInput = {
   today: string;
@@ -54,6 +56,8 @@ export type AdaptInput = {
   /** Active lower-body injuries (current severity). */
   injuries: { id: string; name: string; severity: number; lower: boolean; rising: boolean }[];
   easyTarget: string | null;
+  /** Sessions per week: what was planned and what's been logged. */
+  weekly?: Omit<Parameters<typeof targetSuggestions>[0], "lowerPain">;
 };
 
 const QUALITY = new Set(["tempo", "intervals", "test"]);
@@ -62,7 +66,6 @@ const weekKey = (d: string) => d.slice(0, 10);
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 /** "2026-11-26" → "Thu Nov 26". */
 export const dayLabel = (iso: string) => `${WEEKDAYS[weekday(iso)]} ${MONTHS[Number(iso.slice(5, 7)) - 1]} ${Number(iso.slice(8, 10))}`;
-const isRunWalk = (w: PlanWorkout) => w.sport === "run" && w.phase === "run_walk";
 
 export function proposeChanges(input: AdaptInput): Proposal[] {
   const { today, workouts } = input;
@@ -95,7 +98,7 @@ export function proposeChanges(input: AdaptInput): Proposal[] {
       });
     }
   } else if (worstLower && worstLower.severity >= 1) {
-    // 2. Injury 1–3: no quality work, and hold run/walk levels.
+    // 2. Injury 1–3: no quality work.
     const quality = upcoming.filter((w) => QUALITY.has(w.kind) && within(w, 7));
     if (quality.length) {
       out.push({
@@ -112,37 +115,7 @@ export function proposeChanges(input: AdaptInput): Proposal[] {
     }
   }
 
-  // 3. Run/walk progression: repeat a level when the last one didn't go well.
-  const doneRw = workouts.filter((w) => w.kind.includes("run_walk") && w.state === "done").at(-1);
-  const nextRw = upcoming.find((w) => w.kind.includes("run_walk"));
-  if (doneRw && nextRw) {
-    const last = parseRunWalk(doneRw.title.replace(/.*Run\/walk (\d+):(\d+).*/i, "$1 min run / $2 min walk"));
-    const next = parseRunWalk(nextRw.title.replace(/.*Run\/walk (\d+):(\d+).*/i, "$1 min run / $2 min walk"));
-    // A cut-short session is handled automatically by reconcile(); pain is a judgment call.
-    const hurting = input.injuries.some((i) => i.lower && (i.rising || i.severity >= 3));
-    if (last && next && next.run > last.run && hurting) {
-      const minutes = Math.round(nextRw.duration_min ?? 35);
-      const steps = runWalkSteps(minutes, last.run, last.walk, input.easyTarget);
-      out.push({
-        key: `rw-repeat:${nextRw.id}`,
-        title: `Repeat ${last.run}:${last.walk} before moving to ${next.run}:${next.walk}`,
-        reason: "Pain is up — hold the current level until it's pain-free.",
-        ops: [
-          {
-            op: "update",
-            id: nextRw.id,
-            changes: {
-              title: `${nextRw.kind.startsWith("long") ? "Long run/walk" : "Run/walk"} ${last.run}:${last.walk} · ${stepsMinutes(steps)} min`,
-              steps,
-              notes: `Repeating ${last.run}:${last.walk} (was ${next.run}:${next.walk}).`,
-            },
-          },
-        ],
-      });
-    }
-  }
-
-  // 6. Ramping too fast: trim the next 3 days of running by 20%.
+  // 3. Ramping too fast: trim the next 3 days of running by 20%.
   if (input.ratio != null && input.ratio > 1.5) {
     const runs = upcoming.filter((w) => isRun(w) && within(w, 3) && (w.duration_min ?? 0) >= 20);
     if (runs.length) {
@@ -158,7 +131,71 @@ export function proposeChanges(input: AdaptInput): Proposal[] {
       });
     }
   }
+
+  // 4. Two weeks of more (or fewer) sessions than planned: offer that as the target.
+  if (input.weekly) out.push(...targetSuggestions({ ...input.weekly, lowerPain: worstLower?.severity ?? null }));
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Matching — what each logged workout was
+// ---------------------------------------------------------------------------
+
+export type LoggedSession = {
+  id: string;
+  date: string;
+  minutes: number;
+  title: string;
+  sport: "run" | "ride" | "lift";
+  kind: LiftKind | null;
+  km: number | null;
+  hard: boolean | null;
+};
+
+/**
+ * Logged workout per planned session id. A run counts as the long run only if
+ * it was about that long, and as the speed session first when it was run hard;
+ * otherwise it's one of the easy runs. A short run never ticks off the long
+ * run while there's still time that week to do it. Lifts go by Push / Pull /
+ * Legs, rides in order.
+ */
+export function matchSessions(workouts: PlanWorkout[], pool: LoggedSession[], today: string): Map<string, LoggedSession> {
+  const matched = new Map<string, LoggedSession>();
+  const live = workouts.filter((w) => w.status !== "skipped").sort((a, b) => a.date.localeCompare(b.date));
+  const pace = planPace(workouts);
+  const thisWeek = mondayOf(today);
+  const spare: LoggedSession[] = [];
+  const openFor = (d: LoggedSession) => live.filter((w) => !matched.has(w.id) && w.sport === d.sport && mondayOf(w.date) === mondayOf(d.date));
+  for (const d of [...pool].sort((a, b) => a.date.localeCompare(b.date))) {
+    const open = openFor(d);
+    let hit: PlanWorkout | undefined;
+    if (d.sport === "run") {
+      const runs = open.filter((w) => w.kind !== "race");
+      const km = d.km ?? d.minutes / pace;
+      const kmOf = (w: PlanWorkout) => w.distance_km ?? (w.duration_min ?? 0) / pace;
+      const long = runs.find((w) => runRole(w) === "long");
+      const speed = runs.find((w) => QUALITY.has(w.kind));
+      const easy = runs.find((w) => w !== long && w !== speed);
+      // Judged by the long run's own distance only: easy runs get resized from
+      // what this decides, so using theirs could go back and forth.
+      const wasLong = long && km >= kmOf(long) * (easy ? 0.85 : 0.75);
+      hit =
+        open.find((w) => w.kind === "race" && w.date === d.date) ??
+        (d.hard && speed && !(wasLong && km > kmOf(speed) * 1.5) ? speed : wasLong ? long : (easy ?? speed));
+      if (!hit && runs.length) spare.push(d);
+    } else if (d.sport === "lift") {
+      hit = open.find((w) => w.kind === d.kind) ?? open.find((w) => w.kind === "full") ?? open[0];
+    } else {
+      hit = open[0];
+    }
+    if (hit) matched.set(hit.id, d);
+  }
+  // Once the week is over, a cut-short long run was still the long run.
+  for (const d of spare.filter((d) => mondayOf(d.date) < thisWeek)) {
+    const hit = openFor(d).find((w) => w.kind !== "race");
+    if (hit) matched.set(hit.id, d);
+  }
+  return matched;
 }
 
 // ---------------------------------------------------------------------------
@@ -170,15 +207,16 @@ export type ReconcileInput = {
   workouts: AdaptWorkout[];
   settings: PlanSettings;
   raceDate: string;
+  /** What the weekly miles are worked out from; without it only dates adapt. */
+  volume?: Pick<VolumeInput, "baseline" | "log" | "settledBefore" | "locked" | "paceZones" | "hrFloors"> | null;
   /** First day of the plan (its Monday is week 0). */
   planStart: string;
-  easyTarget: string | null;
   recovery: number | null;
   /** Worst active lower-body pain (0–10), if any. */
   lowerPain: number | null;
   /** Logged runs / lifts / rides (spacing context, incl. before the plan). */
   logged?: Booked[];
-  /** Keys of adjustments already applied (each one-time rule fires once). */
+  /** Keys of adjustments already applied. */
   appliedKeys: Set<string>;
 };
 
@@ -195,9 +233,6 @@ export function reconcile(input: ReconcileInput): Proposal[] {
   const today = input.today < input.planStart ? input.planStart : input.today;
   const live = workouts.filter((w) => w.state !== "skipped");
   const week = mondayOf(today);
-  const weekEnd = [addDays(week, 6), addDays(input.raceDate, -1)].sort()[0]!;
-  const c = planCounts(input.settings);
-  const planMonday = mondayOf(input.planStart);
 
   // 1. Done sessions sit on the day (and, for lifts, the kind) actually done.
   const sync: PlanOp[] = [];
@@ -225,97 +260,16 @@ export function reconcile(input: ReconcileInput): Proposal[] {
   }
   if (sync.length) return [{ key: `sync:${today}`, title: "", reason: "", ops: sync, silent: true }];
 
-  // 2. Run/walk sessions left over from past weeks carry forward in order;
-  //    continuous runs they now overlap are dropped.
-  const leftovers = live.filter((w) => isRunWalk(w) && w.state === "missed");
-  const carryKey = `rw-carry:${week}`;
-  if (leftovers.length && !input.appliedKeys.has(carryKey)) {
-    const queue = [...leftovers, ...live.filter((w) => isRunWalk(w) && pending(w) && !pinnedAhead(w, today))].sort((a, b) =>
-      a.date.localeCompare(b.date),
+  // 2. The miles still to come follow the miles actually run.
+  if (input.volume) {
+    const changes = volumeChanges(
+      { ...input.volume, today: input.today, workouts, settings: input.settings, planStart: input.planStart, raceDate: input.raceDate, lowerPain: input.lowerPain },
+      input.appliedKeys,
     );
-    const doneThisWeek = live.filter((w) => isRun(w) && w.state === "done" && w.date >= week).length;
-    const daysLeft = dayRange(today, weekEnd).length;
-    const raceWeek = mondayOf(input.raceDate);
-    const placed = new Map<string, string>(); // id → week
-    let wk = week;
-    let room = Math.min(daysLeft, Math.max(0, c.runs - doneThisWeek));
-    for (const w of queue) {
-      while (room <= 0 && wk < raceWeek) {
-        wk = addDays(wk, 7);
-        room = c.runs;
-      }
-      if (wk >= raceWeek) break;
-      placed.set(w.id, wk);
-      room--;
-    }
-    const weeks = [...new Set(placed.values())];
-    const ops: PlanOp[] = [];
-    const dropped = live.filter(
-      (w) => isRun(w) && !isRunWalk(w) && pending(w) && !pinnedAhead(w, today) && weeks.includes(mondayOf(w.date)),
-    );
-    for (const w of dropped) ops.push({ op: "skip", id: w.id });
-    for (const wk of weeks) {
-      const days = wk === week ? dayRange(today, weekEnd) : dayRange(wk, addDays(wk, 6));
-      const items = live.filter(
-        (w) =>
-          placed.get(w.id) === wk ||
-          (!placed.has(w.id) && pending(w) && !pinnedAhead(w, today) && mondayOf(w.date) === wk && !dropped.includes(w) && w.kind !== "race"),
-      );
-      const dates = scheduleWeek({
-        items: items.map((w, i) => ({ id: w.id, sport: w.sport, kind: w.kind, duration_min: w.duration_min, seq: placed.has(w.id) ? queue.indexOf(w) : 1000 + i })),
-        days,
-        booked: bookedNear(live, wk, today),
-        weekendLongMin: c.weekendLongMin,
-      });
-      for (const w of items) {
-        const date = dates.get(w.id) ?? days[0]!;
-        const week_index = Math.round(daysBetween(wk, planMonday) / 7);
-        if (date !== w.date || week_index !== w.week_index) ops.push({ op: "update", id: w.id, changes: { date, week_index } });
-      }
-    }
-    const n = leftovers.length;
-    return [
-      {
-        key: carryKey,
-        title: `${n} run/walk session${n === 1 ? "" : "s"} carried into this week`,
-        reason: `Levels go in order, so ${leftovers.map((w) => w.title.split(" · ")[0]).join(", ")} ${n === 1 ? "moves" : "move"} forward and the progression slides back${dropped.length ? ` (${dropped.length} continuous run${dropped.length === 1 ? "" : "s"} dropped to make room)` : ""}.`,
-        ops,
-      },
-    ];
+    if (changes.length) return changes;
   }
 
-  // 3. Run/walk cut short (<80% of planned): repeat that level next time.
-  const lastRw = live.filter((w) => isRunWalk(w) && w.state === "done").sort((a, b) => a.date.localeCompare(b.date)).at(-1);
-  const nextRw = live.filter((w) => isRunWalk(w) && pending(w) && w.kind.includes("run_walk")).sort((a, b) => a.date.localeCompare(b.date))[0];
-  if (lastRw && nextRw && lastRw.actual_min != null && lastRw.duration_min != null && lastRw.actual_min < lastRw.duration_min * 0.8) {
-    const key = `rw-short:${lastRw.id}`;
-    const level = (w: PlanWorkout) => parseRunWalk(w.title.replace(/.*Run\/walk (\d+):(\d+).*/i, "$1 min run / $2 min walk"));
-    const last = level(lastRw);
-    const next = level(nextRw);
-    if (!input.appliedKeys.has(key) && last && next && next.run > last.run) {
-      const steps = runWalkSteps(Math.round(nextRw.duration_min ?? 35), last.run, last.walk, input.easyTarget);
-      return [
-        {
-          key,
-          title: `Repeat ${last.run}:${last.walk} next run`,
-          reason: `${dayLabel(lastRw.actual_date ?? lastRw.date)}'s run/walk was ${Math.round(lastRw.actual_min)} of ${Math.round(lastRw.duration_min)} min, so the next one repeats ${last.run}:${last.walk} before moving to ${next.run}:${next.walk}.`,
-          ops: [
-            {
-              op: "update",
-              id: nextRw.id,
-              changes: {
-                title: `${nextRw.kind.startsWith("long") ? "Long run/walk" : "Run/walk"} ${last.run}:${last.walk} · ${stepsMinutes(steps)} min`,
-                steps,
-                notes: `Repeating ${last.run}:${last.walk} (was ${next.run}:${next.walk}).`,
-              },
-            },
-          ],
-        },
-      ];
-    }
-  }
-
-  // 4. Re-flow what's left of this week over the days left (silent), around pinned sessions.
+  // 3. Re-flow what's left of this week over the days left (silent), around pinned sessions.
   const ops = reflowWeek(live, week, {
     today,
     raceDate: input.raceDate,
@@ -428,10 +382,6 @@ export function reflowWeek(
     });
     at.set(w.id, best);
   }
-  // Run/walk levels stay in order: the days may change, the sequence doesn't.
-  const rw = items.filter(isRunWalk).sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
-  const rwDays = rw.map((w) => at.get(w.id)!).sort();
-  rw.forEach((w, i) => at.set(w.id, rwDays[i]!));
   return items
     .filter((w) => at.get(w.id) !== w.date)
     .map((w): PlanOp => ({ op: "update", id: w.id, changes: { date: at.get(w.id)! } }));
@@ -443,10 +393,3 @@ const isHardKind = (kind: string) => kind.startsWith("long") || QUALITY_KINDS_AD
 const priority = (w: PlanWorkout) =>
   w.sport === "run" ? (isHardKind(w.kind) ? 0 : 1) : w.sport === "lift" ? (w.kind === "legs" ? 2 : 3) : 4;
 const asBooked = (w: PlanWorkout): Booked => ({ date: w.date, sport: w.sport, kind: w.kind });
-
-/** Done and pinned sessions from 3 days before the week through its end (spacing context). */
-function bookedNear(live: AdaptWorkout[], week: string, today: string): Booked[] {
-  return live
-    .filter((w) => (w.state === "done" || pinnedAhead(w, today)) && w.date >= addDays(week, -3) && w.date <= addDays(week, 6))
-    .map((w) => ({ date: w.date, sport: w.sport, kind: w.kind }));
-}

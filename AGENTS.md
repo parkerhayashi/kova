@@ -27,16 +27,19 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 - **Garmin replaces Oura** for sleep, recovery and activity (`lib/garmin.ts`, `lib/data/garmin.ts`, `garmin_daily`).
 - **Training** (Nov 2026, three phases):
   1. **Performance** — `lib/performance.ts`, `lib/data/performance.ts`: load, fitness / fatigue / form, Recovery + Strain, race predictions, pace zones; injury log (`lib/injuries.ts`).
-  2. **Training plan** — `lib/plan-engine.ts` (generate + `scheduleWeek`), `lib/plan-adapt.ts` (`reconcile` = automatic, `proposeChanges` = suggestions), `lib/data/plan.ts`, `lib/plan-review.ts` (weekly Claude review, Mondays). UI on `/training` (`components/training/PlanCard.tsx`).
+  2. **Training plan** — `lib/plan-engine.ts` (generate + `scheduleWeek`), `lib/plan-volume.ts` (miles that follow the logs, changed weekly targets), `lib/plan-adapt.ts` (matching; `reconcile` = automatic, `proposeChanges` = suggestions), `lib/data/plan.ts`, `lib/plan-review.ts` (weekly Claude review, Mondays). UI on `/training` (`components/training/PlanCard.tsx`).
   3. **Insights** — `lib/insights.ts`, `lib/data/insights.ts`, `/insights`: weekly report + nutrition ↔ performance; Recovery / Strain correlations in Trends.
 
 ## How the training plan works (Parker's calls — don't regress them)
 
 - **Weekly targets, not weekdays.** Each week has N runs / lifts / rides. Dates are only pencilled in and re-plan whenever Training loads or Garmin syncs. Anything logged in a week checks off that week's sessions (lifts by Push / Pull / Legs from the Hevy title); a session is only "missed" once its week is over. Parker trains whenever there's time, often a run and a lift the same day, and rarely takes full rest days — rest is suggested only when Recovery, ramp rate or pain call for it. Long runs of 60+ min prefer the weekend.
 - **Lifts are Push / Pull / Legs**, legs once a week by default (running already loads the legs).
-- **The run/walk progression is used exactly as queued** (`training_plan_runs`): queued minutes as straight rounds (42 min at 5:1 = 7 × 5/1). Leftover run/walk sessions carry forward in order. **No warm-ups or cool-downs anywhere in the plan.**
+- **Running is continuous and planned in miles** (no run/walk block; the old `training_plan_runs` queue only shows when there's no plan). Tempo stays in minutes, interval reps in metres. **No warm-ups or cool-downs anywhere in the plan.**
+- **The miles follow what was run.** `projectWeeks()` replays the run log from `settings.baseline`: a week that went to plan changes nothing; a short one holds the build (more in a row step it down, never a catch-up); a longer one moves it up. New miles stay within ~10% a week and +1 mi on the long run, and a short week never makes a later long run longer. It's a function of the logs, not the stored rows, so a late sync corrects itself. Keep it that way. Within a week, extra miles come off the remaining easy runs.
+- **What a workout was decides what it checks off:** a short run never ticks off the long run while the week is still going; a hard run counts as the speed session; missed speed work is repeated, not skipped.
+- **Adjust, don't rebuild:** changing the weekly targets (`adjustPlan`) keeps what's done, pinned days and the build so far. "Start a new plan" is the only thing that starts over.
 - Workouts logged before the plan's start date don't count toward it.
-- **Automatic vs. suggested:** following what was logged is automatic (stored as `plan_suggestions` with `source: 'auto'`, listed on the plan card). Judgment calls — injury, pain, ramp rate, the AI review — are Accept / Dismiss. The AI review never moves dates.
+- **Automatic vs. suggested:** following what was logged is automatic (stored as `plan_suggestions` with `source: 'auto'`, listed on the plan card). Judgment calls — injury, pain, ramp rate, a different number of sessions a week two weeks running, the AI review — are Accept / Dismiss, and sessions changed by an accepted one are left alone afterwards. The AI review never moves dates.
 - Muse can read the plan (`GET /api/muse/running-plan` → `dated_plan`) but can't replace it while one is active (`PUT` returns 409).
 
 ## Working rules

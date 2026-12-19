@@ -3,7 +3,6 @@ import { PageHeader } from "@/components/PageHeader";
 import { PlanCard, PlanSetup } from "@/components/training/PlanCard";
 import { TrainingApp } from "@/components/training/TrainingApp";
 import {
-  countRunWalkQueue,
   getActivePlan,
   getPendingSuggestions,
   reconcilePlan,
@@ -69,7 +68,7 @@ export default async function TrainingPage({
     garmin.filter((a) => a.sport === "strength"),
   );
   // The dated plan: rules may add suggestions on load; the weekly AI review runs after the response.
-  const [activePlan, queueCount, race] = await Promise.all([getActivePlan(), countRunWalkQueue(), getUpcomingRace(today)]);
+  const [activePlan, race] = await Promise.all([getActivePlan(), getUpcomingRace(today)]);
   if (activePlan) {
     await refreshRuleSuggestions().catch((err) => console.error("[plan] rules failed", err));
     activePlan.suggestions = await getPendingSuggestions(activePlan.plan.id);
@@ -88,12 +87,11 @@ export default async function TrainingPage({
         subtitle="Runs, lifts and rides on one calendar, with run fuel and race carb loads."
       />
       {activePlan ? (
-        <PlanCard data={activePlan} today={today} queueCount={queueCount} />
+        <PlanCard data={activePlan} today={today} />
       ) : (
         <PlanSetup
           raceName={race ? raceTitle({ race_name: race.name, event_type: race.event_type }, race.distance_km) : null}
           raceDate={race?.date ?? null}
-          queueCount={queueCount}
         />
       )}
       <TrainingApp
