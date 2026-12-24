@@ -12,9 +12,12 @@ import {
   MANUAL_NUDGE_LIMIT,
   parseActivityLevel,
   parseAdaptiveEnergyState,
+  parseCalorieMode,
   resolveAdaptiveEnergy,
   resolveBmr,
+  resolveModeKcal,
   type AdaptiveEnergyState,
+  type CalorieMode,
   type ComputedNutritionGoals,
   type GoalInputs,
 } from "@/lib/nutrition-goals";
@@ -209,7 +212,8 @@ async function gatherGoalInputs(date: string): Promise<GoalInputs> {
     weight_lbs: profile.weight_lbs,
     body_fat_pct,
     weight_goal_lbs: settings?.weight_goal_lbs ?? null,
-    body_fat_goal_pct: settings?.body_fat_goal_pct ?? null,
+    calorie_mode: parseCalorieMode(settings?.calorie_mode),
+    calorie_mode_kcal: settings?.calorie_mode_kcal ?? null,
     height_m: profile.height_m,
     age: profile.age,
     biological_sex: profile.biological_sex,
@@ -414,9 +418,24 @@ export async function stopDietBreak(): Promise<void> {
 }
 
 export async function saveNutritionTargets(input: {
+  calorie_mode: CalorieMode;
+  /** Deficit / surplus size; ignored for maintain. */
+  calorie_mode_kcal: number | null;
   weight_goal_lbs: number | null;
-  body_fat_goal_pct: number | null;
 }): Promise<void> {
+  const mode = parseCalorieMode(input.calorie_mode);
+  const kcal =
+    mode === "maintain" || input.calorie_mode_kcal == null
+      ? null
+      : resolveModeKcal(mode, input.calorie_mode_kcal);
+  const goal =
+    input.weight_goal_lbs != null &&
+    Number.isFinite(input.weight_goal_lbs) &&
+    input.weight_goal_lbs > 50 &&
+    input.weight_goal_lbs < 500
+      ? input.weight_goal_lbs
+      : null;
+
   const db = createServiceClient();
   const { data: row } = await db
     .from("user_settings")
@@ -425,13 +444,15 @@ export async function saveNutritionTargets(input: {
     .maybeSingle();
   if (!row) throw new Error("Settings not found");
 
-  await db
+  const { error } = await db
     .from("user_settings")
     .update({
-      weight_goal_lbs: input.weight_goal_lbs,
-      body_fat_goal_pct: input.body_fat_goal_pct,
+      calorie_mode: mode,
+      calorie_mode_kcal: kcal,
+      weight_goal_lbs: goal,
     })
     .eq("id", row.id);
+  if (error) throw new Error(error.message);
 }
 
 /** Zero the intake/weight TDEE nudge and pause re-review for 14 days. */

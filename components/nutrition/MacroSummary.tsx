@@ -14,15 +14,15 @@ export function GoalBreakdown({ meta }: { meta: NutritionGoalMeta }) {
         {meta.adaptive_adjustment !== 0
           ? ` · ${meta.adaptive_adjustment > 0 ? "+" : ""}${meta.adaptive_adjustment} kcal from intake/weight`
           : ""}
-        {meta.calorie_adjustment !== 0
-          ? ` · ${meta.calorie_adjustment > 0 ? "+" : ""}${meta.calorie_adjustment} kcal goal adjustment`
-          : ""}
         {meta.diet_break_active
           ? " · diet break (at maintenance)"
           : meta.reverse_diet_active
             ? ` · reverse diet (+${meta.reverse_diet_added_kcal} kcal ramped)`
-            : ""}
-        {meta.adjustment_reason ? ` (${meta.adjustment_reason})` : ""}
+            : meta.calorie_mode === "cut"
+              ? ` · −${meta.calorie_mode_kcal} kcal cut`
+              : meta.calorie_mode === "bulk"
+                ? ` · +${meta.calorie_mode_kcal} kcal bulk`
+                : " · maintain"}
         {meta.adaptive_reason && meta.adaptive_adjustment !== 0
           ? ` · ${meta.adaptive_reason}`
           : ""}

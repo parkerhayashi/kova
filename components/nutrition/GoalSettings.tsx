@@ -17,10 +17,15 @@ import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
 import { Field, Input } from "@/components/ui/Input";
 import { GoalBreakdown } from "@/components/nutrition/MacroSummary";
-import type { ComputedNutritionGoals } from "@/lib/nutrition-goals";
+import type { CalorieMode, ComputedNutritionGoals } from "@/lib/nutrition-goals";
 import {
   activityLevelLabel,
   bmrFormulaLabel,
+  calorieModeLabel,
+  DEFAULT_BULK_KCAL,
+  DEFAULT_CUT_KCAL,
+  MAX_MODE_KCAL,
+  MIN_MODE_KCAL,
 } from "@/lib/nutrition-goals";
 import type { DietBreakDurationDays, DietBreakView } from "@/lib/diet-break";
 import type { ReverseDietView } from "@/lib/reverse-diet";
@@ -40,8 +45,13 @@ export function GoalSettings({
   const [weightGoal, setWeightGoal] = useState(
     meta.weight_goal_lbs != null ? String(meta.weight_goal_lbs) : "",
   );
-  const [bodyFatGoal, setBodyFatGoal] = useState(
-    meta.body_fat_goal_pct != null ? String(meta.body_fat_goal_pct) : "",
+  const [mode, setMode] = useState<CalorieMode>(meta.calorie_mode);
+  // Remember a separate amount per mode so switching back and forth keeps it.
+  const [cutKcal, setCutKcal] = useState(
+    String(meta.calorie_mode === "cut" ? meta.calorie_mode_kcal : DEFAULT_CUT_KCAL),
+  );
+  const [bulkKcal, setBulkKcal] = useState(
+    String(meta.calorie_mode === "bulk" ? meta.calorie_mode_kcal : DEFAULT_BULK_KCAL),
   );
   const [breakDuration, setBreakDuration] =
     useState<DietBreakDurationDays>(7);
@@ -98,14 +108,48 @@ export function GoalSettings({
     });
   }
 
+  const modeKcalRaw = mode === "cut" ? cutKcal : mode === "bulk" ? bulkKcal : "";
+  const modeKcal = Number(modeKcalRaw);
+  const modeKcalValid =
+    mode === "maintain" ||
+    (modeKcalRaw.trim() !== "" &&
+      Number.isFinite(modeKcal) &&
+      modeKcal >= MIN_MODE_KCAL &&
+      modeKcal <= MAX_MODE_KCAL);
+  const previewCalories = Math.max(
+    1200,
+    Math.round(
+      meta.maintenance_calories +
+        (mode === "cut" ? -modeKcal : mode === "bulk" ? modeKcal : 0),
+    ),
+  );
+
+  function setModeKcal(value: string) {
+    if (mode === "cut") setCutKcal(value);
+    else if (mode === "bulk") setBulkKcal(value);
+  }
+
+  function stepModeKcal(delta: number) {
+    const base = Number.isFinite(modeKcal) ? modeKcal : 0;
+    setModeKcal(
+      String(Math.min(MAX_MODE_KCAL, Math.max(MIN_MODE_KCAL, Math.round(base + delta)))),
+    );
+  }
+
   function handleSave() {
+    if (!modeKcalValid) return;
     startTransition(async () => {
-      await saveNutritionTargets({
-        weight_goal_lbs: weightGoal.trim() ? Number(weightGoal) : null,
-        body_fat_goal_pct: bodyFatGoal.trim() ? Number(bodyFatGoal) : null,
-      });
-      setSaved(true);
-      setTimeout(() => setSaved(false), 2000);
+      try {
+        await saveNutritionTargets({
+          calorie_mode: mode,
+          calorie_mode_kcal: mode === "maintain" ? null : modeKcal,
+          weight_goal_lbs: weightGoal.trim() ? Number(weightGoal) : null,
+        });
+        setSaved(true);
+        setTimeout(() => setSaved(false), 2000);
+      } catch (err) {
+        flash(err instanceof Error ? err.message : "Could not save");
+      }
     });
   }
 
@@ -177,9 +221,11 @@ export function GoalSettings({
       ? "diet break"
       : reverse.active
         ? "reverse diet"
-        : meta.weight_goal_lbs != null
-          ? `→ ${meta.weight_goal_lbs} lb`
-          : null,
+        : meta.calorie_mode === "cut"
+          ? `cut −${meta.calorie_mode_kcal}`
+          : meta.calorie_mode === "bulk"
+            ? `bulk +${meta.calorie_mode_kcal}`
+            : "maintain",
   ].filter(Boolean);
 
   const durationOptions: { label: string; value: DietBreakDurationDays }[] = [
@@ -212,9 +258,10 @@ export function GoalSettings({
       {open ? (
         <div className="border-border mt-4 space-y-4 border-t pt-4">
           <p className="body-copy text-sm">
-            Calories and macros derive from your weight, lean mass, TDEE estimate,
-            small intake/weight nudges, and the goals below. Diet break holds you
-            at maintenance; reverse diet climbs toward it after a cut.
+            Calories start from maintenance (TDEE estimate plus the intake/weight
+            nudge), then follow the mode you pick: a deficit to cut, maintenance
+            to maintain, or a surplus to bulk. Diet break holds you at
+            maintenance; reverse diet climbs toward it after a cut.
           </p>
 
           <div className="rounded-xl bg-[rgba(255,255,255,0.03)] px-3 py-3 space-y-2">
@@ -312,30 +359,94 @@ export function GoalSettings({
             ) : null}
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Weight goal (lb)">
-              <Input
-                type="number"
-                step="0.5"
-                inputMode="decimal"
-                placeholder="e.g. 175"
-                value={weightGoal}
-                onChange={(e) => setWeightGoal(e.target.value)}
-                disabled={modeLocked}
-              />
-            </Field>
-            <Field label="Body fat goal (%)">
-              <Input
-                type="number"
-                step="0.1"
-                inputMode="decimal"
-                placeholder="e.g. 15"
-                value={bodyFatGoal}
-                onChange={(e) => setBodyFatGoal(e.target.value)}
-                disabled={modeLocked}
-              />
-            </Field>
+          <div className="rounded-xl bg-[rgba(255,255,255,0.03)] px-3 py-3 space-y-3">
+            <span className="metric-label">Goal</span>
+            <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="Calorie mode">
+              {(["cut", "maintain", "bulk"] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === m}
+                  onClick={() => setMode(m)}
+                  disabled={modeLocked}
+                  className={cn(
+                    "rounded-lg border px-3 py-2 text-sm font-medium transition-colors disabled:opacity-50",
+                    mode === m
+                      ? "border-border-strong text-text-primary bg-[rgba(255,255,255,0.07)]"
+                      : "border-border text-text-muted hover:text-text-primary hover:bg-[rgba(255,255,255,0.04)]",
+                  )}
+                >
+                  {calorieModeLabel(m)}
+                </button>
+              ))}
+            </div>
+            {mode === "maintain" ? (
+              <p className="text-text-muted text-xs">
+                Eat at maintenance: {meta.maintenance_calories} kcal.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => stepModeKcal(-50)}
+                    disabled={modeLocked}
+                    aria-label={`Decrease ${mode === "cut" ? "deficit" : "surplus"} by 50 kcal`}
+                  >
+                    −50
+                  </Button>
+                  <Input
+                    type="number"
+                    step="50"
+                    inputMode="numeric"
+                    aria-label={mode === "cut" ? "Deficit in kcal" : "Surplus in kcal"}
+                    className="w-24 text-center tabular-nums"
+                    value={modeKcalRaw}
+                    onChange={(e) => setModeKcal(e.target.value)}
+                    disabled={modeLocked}
+                  />
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => stepModeKcal(50)}
+                    disabled={modeLocked}
+                    aria-label={`Increase ${mode === "cut" ? "deficit" : "surplus"} by 50 kcal`}
+                  >
+                    +50
+                  </Button>
+                  <span className="text-text-muted text-xs">
+                    kcal {mode === "cut" ? "deficit" : "surplus"}
+                  </span>
+                </div>
+                <p className="text-text-muted text-xs">
+                  {modeKcalValid
+                    ? `${meta.maintenance_calories} ${mode === "cut" ? "−" : "+"} ${modeKcal} = ${previewCalories} kcal`
+                    : `Enter ${MIN_MODE_KCAL}–${MAX_MODE_KCAL} kcal`}
+                </p>
+              </div>
+            )}
+            {modeLocked ? (
+              <p className="text-text-muted text-xs">
+                Locked while a {dietBreak.active ? "diet break" : "reverse diet"} is running.
+              </p>
+            ) : null}
           </div>
+
+          <Field label="Goal weight (lb) · optional">
+            <Input
+              type="number"
+              step="0.5"
+              inputMode="decimal"
+              placeholder="e.g. 152"
+              value={weightGoal}
+              onChange={(e) => setWeightGoal(e.target.value)}
+            />
+          </Field>
+          <p className="text-text-muted -mt-2 text-xs">
+            Shown on the weight chart. It doesn&apos;t change your calories.
+          </p>
 
           <div className="text-text-muted space-y-1 text-xs">
             <p>
@@ -352,7 +463,13 @@ export function GoalSettings({
                 ? ` · ${meta.adaptive_adjustment > 0 ? "+" : ""}${meta.adaptive_adjustment} from intake/weight`
                 : ""}
               {meta.calorie_adjustment !== 0
-                ? ` · ${meta.calorie_adjustment > 0 ? "+" : ""}${meta.calorie_adjustment} goal adjustment`
+                ? ` · ${meta.calorie_adjustment > 0 ? "+" : ""}${meta.calorie_adjustment} ${
+                    meta.diet_break_active
+                      ? "diet break"
+                      : meta.reverse_diet_active
+                        ? "reverse diet"
+                        : meta.calorie_mode
+                  }`
                 : ""}
             </p>
             {meta.adaptive_reason ? (
@@ -440,7 +557,7 @@ export function GoalSettings({
             <Button
               type="button"
               onClick={handleSave}
-              disabled={pending || modeLocked}
+              disabled={pending || !modeKcalValid}
             >
               {pending ? "Saving…" : "Save goals"}
             </Button>

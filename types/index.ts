@@ -697,8 +697,14 @@ export interface SupplementLog {
 export interface UserSettings {
   id: string;
   sleep_need_hours: number | null;
+  /** Reference for the weight chart / insights — doesn't set calories. */
   weight_goal_lbs: number | null;
+  /** Retired — calories follow calorie_mode now (column kept). */
   body_fat_goal_pct: number | null;
+  /** cut | maintain | bulk — calorie target relative to maintenance. */
+  calorie_mode: string | null;
+  /** Deficit (cut) / surplus (bulk) in kcal; null = default (cut 500, bulk 250). */
+  calorie_mode_kcal: number | null;
   age: number | null;
   height_m: number | null;
   biological_sex: string | null;

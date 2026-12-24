@@ -165,10 +165,7 @@ async function gatherContext(): Promise<CutCoachContext> {
   const loggedDays7 = avgCal?.count ?? 0;
 
   const phase = detectCutPhase({
-    weight_lbs: weight.current_lbs,
-    weight_goal_lbs: weight.goal_lbs,
-    body_fat_pct: goals.meta.current_body_fat_pct ?? profile.body_fat_pct,
-    body_fat_goal_pct: settings?.body_fat_goal_pct ?? null,
+    calorie_mode: goals.meta.calorie_mode,
     reverse_diet_active: goals.meta.reverse_diet_active,
     diet_break_active: goals.meta.diet_break_active,
   });

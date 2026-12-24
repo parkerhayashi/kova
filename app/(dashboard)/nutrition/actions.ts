@@ -25,6 +25,7 @@ import {
 } from "@/lib/data/saved-meals";
 import { buildMealRow } from "@/lib/nutrition";
 import type { DietBreakDurationDays } from "@/lib/diet-break";
+import type { CalorieMode } from "@/lib/nutrition-goals";
 import type {
   DietBreakState,
   NutrientProfile,
@@ -96,8 +97,9 @@ export async function removeMealGroup(groupId: string): Promise<void> {
 }
 
 export async function saveNutritionTargets(input: {
+  calorie_mode: CalorieMode;
+  calorie_mode_kcal: number | null;
   weight_goal_lbs: number | null;
-  body_fat_goal_pct: number | null;
 }): Promise<void> {
   await persistTargets(input);
   refresh();

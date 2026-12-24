@@ -14,9 +14,45 @@ const MIN_DAILY_CALORIES = 400;
 const MAX_ADAPTIVE_DELTA = 250;
 
 export type ActivityLevel = "sedentary" | "light" | "moderate" | "high";
+/** What the calorie target does relative to maintenance — chosen by the user. */
+export type CalorieMode = "cut" | "maintain" | "bulk";
 export type BmrFormula = "katch_mcardle" | "mifflin_st_jeor";
 
 export const DEFAULT_ACTIVITY_LEVEL: ActivityLevel = "moderate";
+
+export const DEFAULT_CALORIE_MODE: CalorieMode = "maintain";
+/** Default deficit / surplus (kcal) when the user hasn't set one. */
+export const DEFAULT_CUT_KCAL = 500;
+export const DEFAULT_BULK_KCAL = 250;
+/** Sane bounds for a chosen deficit / surplus. */
+export const MIN_MODE_KCAL = 50;
+export const MAX_MODE_KCAL = 1000;
+
+export function parseCalorieMode(raw: unknown): CalorieMode {
+  if (raw === "cut" || raw === "maintain" || raw === "bulk") return raw;
+  return DEFAULT_CALORIE_MODE;
+}
+
+export function calorieModeLabel(mode: CalorieMode): string {
+  switch (mode) {
+    case "cut":
+      return "Cut";
+    case "maintain":
+      return "Maintain";
+    case "bulk":
+      return "Bulk";
+  }
+}
+
+/** Deficit (cut) or surplus (bulk) size in kcal, positive; 0 for maintain. */
+export function resolveModeKcal(mode: CalorieMode, raw: unknown): number {
+  if (mode === "maintain") return 0;
+  const n = typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+  if (n == null || n <= 0) {
+    return mode === "cut" ? DEFAULT_CUT_KCAL : DEFAULT_BULK_KCAL;
+  }
+  return Math.round(clamp(n, MIN_MODE_KCAL, MAX_MODE_KCAL));
+}
 
 export const ACTIVITY_MULTIPLIERS: Record<ActivityLevel, number> = {
   sedentary: 1.2,
@@ -89,8 +125,11 @@ export type AdaptiveEnergySnapshot = {
 export type NutritionGoalMeta = {
   current_weight_lbs: number | null;
   current_body_fat_pct: number | null;
+  /** Reference only (weight chart / insights) — does not change calories. */
   weight_goal_lbs: number | null;
-  body_fat_goal_pct: number | null;
+  calorie_mode: CalorieMode;
+  /** Deficit (cut) or surplus (bulk) in kcal, positive; 0 when maintaining. */
+  calorie_mode_kcal: number;
   bmr: number;
   bmr_formula: BmrFormula;
   activity_level: ActivityLevel;
@@ -122,7 +161,9 @@ export type GoalInputs = {
   weight_lbs: number | null;
   body_fat_pct: number | null;
   weight_goal_lbs: number | null;
-  body_fat_goal_pct: number | null;
+  calorie_mode?: CalorieMode | null;
+  /** Chosen deficit / surplus; null → default for the mode. */
+  calorie_mode_kcal?: number | null;
   height_m: number | null;
   age: number | null;
   biological_sex: string | null;
@@ -490,39 +531,19 @@ export function estimateMaintenanceCalories(input: {
   };
 }
 
-export function calorieAdjustment(input: {
-  current_weight_lbs: number;
-  weight_goal_lbs: number | null;
-  current_body_fat_pct: number;
-  body_fat_goal_pct: number | null;
-}): { adjustment: number; reason: string | null } {
-  let adjustment = 0;
-  const reasons: string[] = [];
-
-  if (input.weight_goal_lbs != null) {
-    const delta = input.current_weight_lbs - input.weight_goal_lbs;
-    if (delta > 1) {
-      adjustment -= 500;
-      reasons.push(`−500 toward ${input.weight_goal_lbs} lb`);
-    } else if (delta < -1) {
-      adjustment += 300;
-      reasons.push(`+300 toward ${input.weight_goal_lbs} lb`);
-    }
+/** Cut = maintenance − deficit, bulk = maintenance + surplus, maintain = maintenance. */
+export function calorieModeAdjustment(
+  mode: CalorieMode,
+  kcal: number,
+): { adjustment: number; reason: string | null } {
+  switch (mode) {
+    case "cut":
+      return { adjustment: -kcal, reason: `Cut: −${kcal} kcal deficit` };
+    case "bulk":
+      return { adjustment: kcal, reason: `Bulk: +${kcal} kcal surplus` };
+    case "maintain":
+      return { adjustment: 0, reason: null };
   }
-
-  if (
-    input.body_fat_goal_pct != null &&
-    input.current_body_fat_pct > input.body_fat_goal_pct + 0.5 &&
-    adjustment >= 0
-  ) {
-    adjustment -= 400;
-    reasons.push(`−400 toward ${input.body_fat_goal_pct}% body fat`);
-  }
-
-  return {
-    adjustment,
-    reason: reasons.length > 0 ? reasons.join(" · ") : null,
-  };
 }
 
 function adaptiveReason(snapshot: AdaptiveEnergySnapshot): string {
@@ -536,7 +557,7 @@ function adaptiveReason(snapshot: AdaptiveEnergySnapshot): string {
   return `${snapshot.loggedDays}d intake vs ${weight} over ${snapshot.windowDays}d`;
 }
 
-/** Derive daily macro targets from body composition, TDEE, and goals. */
+/** Derive daily macro targets from body composition, TDEE, and the chosen mode. */
 export function computeNutritionGoals(input: GoalInputs): ComputedNutritionGoals {
   const weight_lbs = input.weight_lbs ?? 170;
   const weight_kg = lbsToKg(weight_lbs);
@@ -557,6 +578,9 @@ export function computeNutritionGoals(input: GoalInputs): ComputedNutritionGoals
     sex: input.biological_sex,
     body_fat_pct: input.body_fat_pct,
   });
+
+  const calorie_mode = parseCalorieMode(input.calorie_mode);
+  const calorie_mode_kcal = resolveModeKcal(calorie_mode, input.calorie_mode_kcal);
 
   const { tdee, maintenance, source, adaptiveAdjustment } =
     estimateMaintenanceCalories({
@@ -593,12 +617,7 @@ export function computeNutritionGoals(input: GoalInputs): ComputedNutritionGoals
     reverse_diet_added_kcal = input.reverseDiet.added_kcal;
     reverse_diet_detail = rev.reason;
   } else {
-    const adj = calorieAdjustment({
-      current_weight_lbs: weight_lbs,
-      weight_goal_lbs: input.weight_goal_lbs,
-      current_body_fat_pct: body_fat,
-      body_fat_goal_pct: input.body_fat_goal_pct,
-    });
+    const adj = calorieModeAdjustment(calorie_mode, calorie_mode_kcal);
     adjustment = adj.adjustment;
     reason = adj.reason;
     calories = Math.max(1200, Math.round(maintenance + adjustment));
@@ -618,7 +637,8 @@ export function computeNutritionGoals(input: GoalInputs): ComputedNutritionGoals
       current_weight_lbs: input.weight_lbs,
       current_body_fat_pct: input.body_fat_pct,
       weight_goal_lbs: input.weight_goal_lbs,
-      body_fat_goal_pct: input.body_fat_goal_pct,
+      calorie_mode,
+      calorie_mode_kcal,
       bmr,
       bmr_formula,
       activity_level,

@@ -142,31 +142,15 @@ function insufficientDataCopy(phase: CutPhase): {
       };
   }
 }
+/** The coach's phase is the calorie mode the user picked (or an active break/reverse). */
 export function detectCutPhase(input: {
-  weight_lbs: number | null;
-  weight_goal_lbs: number | null;
-  body_fat_pct: number | null;
-  body_fat_goal_pct: number | null;
+  calorie_mode: "cut" | "maintain" | "bulk";
   reverse_diet_active?: boolean;
   diet_break_active?: boolean;
 }): CutPhase {
   if (input.diet_break_active) return "diet_break";
   if (input.reverse_diet_active) return "reverse";
-  const weight = input.weight_lbs;
-  const goal = input.weight_goal_lbs;
-  if (weight != null && goal != null) {
-    if (weight > goal + 0.5) return "cut";
-    if (weight < goal) return "bulk";
-    if (Math.abs(weight - goal) <= 0.5) return "maintain";
-  }
-  if (
-    input.body_fat_pct != null &&
-    input.body_fat_goal_pct != null &&
-    input.body_fat_pct > input.body_fat_goal_pct + 0.5
-  ) {
-    return "cut";
-  }
-  return "cut";
+  return input.calorie_mode;
 }
 
 function round1(n: number): number {

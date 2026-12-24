@@ -477,8 +477,8 @@ alter table supplements add column if not exists nutrients jsonb;
 create table if not exists user_settings (
   id                      uuid primary key default gen_random_uuid(),
   sleep_need_hours        float default 8,    -- personal sleep baseline
-  weight_goal_lbs         float,
-  body_fat_goal_pct       float,  -- target body fat % for macro/calorie adjustment
+  weight_goal_lbs         float,  -- reference for the weight chart; doesn't set calories
+  body_fat_goal_pct       float,  -- retired: calories follow calorie_mode now
   age                     int,    -- canonical profile (Oura fills gaps until set)
   height_m                float,    -- meters
   biological_sex          text,     -- male | female | other
@@ -538,6 +538,14 @@ alter table user_settings
 
 alter table user_settings
   add column if not exists adaptive_energy_state jsonb;
+
+-- Calorie mode (Dec 2026): the target is maintenance − deficit (cut), maintenance
+-- (maintain) or maintenance + surplus (bulk). Replaces deriving the deficit from
+-- weight_goal_lbs / body_fat_goal_pct, which now only feed the weight chart.
+alter table user_settings
+  add column if not exists calorie_mode text default 'maintain';  -- cut | maintain | bulk
+alter table user_settings
+  add column if not exists calorie_mode_kcal int;  -- deficit/surplus size; null = default (cut 500, bulk 250)
 
 alter table user_settings
   add column if not exists visual_body_fat_state jsonb;
